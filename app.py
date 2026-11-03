@@ -336,20 +336,32 @@ def plot_distribution(df: pd.DataFrame, col: str) -> go.Figure:
     return fig
 
 
-def export_plot_png(fig: go.Figure, folder: str, channel: str, window_start: float,
+def fmt_seconds(x: float) -> str:
+    """Seconds with up to 3 decimals and no trailing zeros (0 -> '0', 299.999 -> '299.999'), so a
+    file that really spans 299.999 s is never labelled 300 s by rounding."""
+    return f"{float(x):.3f}".rstrip("0").rstrip(".")
+
+
+def export_filename(source_file: str, channel: str, window_start: float, window_end: float,
+                    suffix: str, ext: str) -> str:
+    """Export filenames are built from the SOURCE file's own name (e.g. 09_57_37.txt ->
+    09_57_37), not from the moment the analysis happened, so an export can always be traced
+    back to the log file it came from. The window's elapsed-second range stays in the name
+    so several windows cut from one growing file don't overwrite each other."""
+    stem = os.path.splitext(os.path.basename(source_file))[0] if source_file else "unknown_source"
+    return f"{stem}_{channel}_{fmt_seconds(window_start)}-{fmt_seconds(window_end)}s_{suffix}.{ext}"
+
+
+def export_plot_png(fig: go.Figure, folder: str, source_file: str, channel: str, window_start: float,
                      window_end: float, plot_name: str) -> tuple[bool, str]:
-    """Write one Plotly figure to <folder> as a PNG. Filename = real-world export time
-    (what you asked for) + the window's elapsed-second range (so exports from different
-    windows don't collide or look identical — the Time column itself has no real calendar
-    timestamp, only elapsed seconds, so this is the closest stand-in).
-    Returns (success, full_path_or_error_message)."""
+    """Write one Plotly figure to <folder> as a PNG, named after the source file (see
+    export_filename). Returns (success, full_path_or_error_message)."""
     try:
         os.makedirs(folder, exist_ok=True)
     except Exception as e:
         return False, f"Could not create/access folder '{folder}': {e}"
 
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    filename = f"{timestamp}_{channel}_{window_start:.0f}-{window_end:.0f}s_{plot_name}.png"
+    filename = export_filename(source_file, channel, window_start, window_end, plot_name, "png")
     full_path = os.path.join(folder, filename)
     try:
         fig.write_image(full_path, format="png", width=1200, height=700, scale=2)
@@ -358,6 +370,141 @@ def export_plot_png(fig: go.Figure, folder: str, channel: str, window_start: flo
         return False, (f"PNG export failed ({e}). Plot export needs Google Chrome installed on "
                         f"this PC (the 'kaleido' package drives it). If Chrome is installed in a "
                         f"non-standard place, set the BROWSER_PATH environment variable to chrome.exe.")
+
+
+def _fmt_metric(v) -> str:
+    if v is None:
+        return "N/A"
+    if isinstance(v, (float, np.floating)):
+        return "N/A" if np.isnan(v) else f"{v:,.6f}"
+    return f"{v:,}" if isinstance(v, (int, np.integer)) else str(v)
+
+
+def _sub_band_lines(shape_info: dict, settings: dict) -> list[str]:
+    """Text block for the whole-spectrum sub-band scan, used by the metrics .txt."""
+    if not settings.get("scan_on"):
+        return [f"{'Sub-band scan':<28}: OFF (verdict from the shape band only)"]
+    scan, failed = shape_info["scan"], shape_info["failed"]
+    lines = [f"WHOLE-SPECTRUM SUB-BAND SCAN (width {settings['sub_band_hz']:g} Hz, "
+             f"R2 threshold {settings['r2_threshold']:g})"]
+    lines.append("-" * 60)
+    lines.append(f"{'Sub-bands checked':<28}: {sum(r['status'] != 'Not enough bins' for r in scan)} of {len(scan)}")
+    lines.append(f"{'Sub-bands failing':<28}: {len(failed)}"
+                 + (f"  ({', '.join(r['band'] for r in failed)})" if failed else ""))
+    for r in scan:
+        lines.append(f"  {r['band']:<18} R2 = {_fmt_metric(r['r2']):<12} {r['status']}")
+    lines.append("")
+    return lines
+
+
+def export_metrics_txt(folder: str, source_file: str, channel: str, window_start: float,
+                       window_end: float, n_rows: int, ts_metrics: dict, fft_diag: dict,
+                       shape_info: dict, settings: dict) -> tuple[bool, str]:
+    """Write every metric shown on screen for one analysed window — time-series metrics, FFT
+    diagnostics and the shape/good-weld verdict — to a plain .txt next to the PNGs, named after
+    the source file. Independent of Chrome/kaleido, so it is written even if PNG export fails.
+    Returns (success, full_path_or_error_message)."""
+    try:
+        os.makedirs(folder, exist_ok=True)
+        full_path = os.path.join(
+            folder, export_filename(source_file, channel, window_start, window_end, "metrics", "txt"))
+        shape = shape_info["shape"]
+        lines = [
+            "SENSOR STREAM MONITOR - WINDOW METRICS",
+            "=" * 60,
+            f"Source file   : {os.path.basename(source_file) if source_file else 'unknown'}",
+            f"Channel       : {channel}",
+            f"Window        : {window_start:.3f} s - {window_end:.3f} s  ({n_rows:,} rows)",
+            f"Analysed at   : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Sampling rate : {settings['sampling_rate']} Hz (nominal)",
+            "",
+            "TIME-SERIES METRICS",
+            "-" * 60,
+            *[f"{k:<28}: {_fmt_metric(v)}" for k, v in ts_metrics.items()],
+            "",
+            f"FFT DIAGNOSTICS (FFT band {settings['fft_low']:g}-{settings['fft_high']:g} Hz)",
+            "-" * 60,
+            *[f"{k:<28}: {_fmt_metric(v)}" for k, v in fft_diag.items()],
+            "",
+            f"SHAPE CLASSIFICATION (band {settings['shape_band_low']:g}-{settings['shape_band_high']:g} Hz,"
+            f" R2 threshold {settings['r2_threshold']:g})",
+            "-" * 60,
+            f"{'R2 (quadratic fit)':<28}: {_fmt_metric(shape['r2_quadratic'])}",
+            f"{'Concavity':<28}: {shape['concavity'] or 'N/A'}",
+            f"{'Shape':<28}: {'Inverted parabola' if shape_info['band_good'] else shape['label']}",
+            "",
+            *_sub_band_lines(shape_info, settings),
+            f"{'FINAL VERDICT':<28}: {shape_info['verdict']}",
+            f"{'Heuristic reading':<28}: "
+            f"{'possible GOOD weld' if shape_info['is_good'] else 'possible BAD weld / not matching the good-weld rule'}",
+            "",
+            "Note: the shape rule is a heuristic, not a validated accept/reject gate.",
+        ]
+        with open(full_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        return True, full_path
+    except Exception as e:
+        return False, f"Metrics .txt export failed: {e}"
+
+
+def scan_sub_bands(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_hz: float, bin_hz: float,
+                   r2_threshold: float) -> list[dict]:
+    """Split the WHOLE spectrum (0 Hz up to the highest FFT frequency) into band_hz-wide sub-bands,
+    build the peak envelope of each, fit a quadratic, and record its R². A sub-band FAILS when its
+    R² is below r2_threshold (or it is perfectly flat). A sub-band with fewer than 5 envelope bins
+    is reported as 'Not enough bins' and is NOT counted as a failure."""
+    rows = []
+    if len(raw_freqs) == 0:
+        return rows
+    top = float(raw_freqs.max())
+    lo = 0.0
+    while lo < top:
+        hi = lo + band_hz
+        m = (raw_freqs >= lo) & (raw_freqs < hi)
+        pf, pm = bin_peaks_by_frequency(raw_freqs[m], raw_mags[m], bin_hz)
+        label = f"{lo:g}–{min(hi, top):g} Hz"
+        if len(pf) < 5:
+            rows.append({"band": label, "lo": lo, "hi": hi, "r2": np.nan, "status": "Not enough bins"})
+        else:
+            s = classify_curve_shape(pf, pm, r2_threshold)
+            failed = s["label"] in ("No clear shape", "Flat (no variation)")
+            rows.append({"band": label, "lo": lo, "hi": hi, "r2": s["r2_quadratic"],
+                         "status": "FAIL" if failed else "ok"})
+        lo = hi
+    return rows
+
+
+def assess_shape(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_low: float, band_high: float,
+                 bin_hz: float, r2_threshold: float, require_inverted: bool,
+                 scan_on: bool = False, sub_band_width: float = 20.0) -> dict:
+    """The single source of truth for a window's good/bad-weld verdict, so the on-screen panel, the
+    history log and the exports can never disagree.
+
+    Rule: (1) if scan_on, every sub-band of the whole spectrum is checked and the weld is BAD as soon
+    as ANY sub-band has R² below the threshold; (2) otherwise the shape band (e.g. 100-120 Hz) decides:
+    good = inverted parabola with R² >= threshold."""
+    band_f, band_m = mask_band(raw_freqs, raw_mags, band_low, band_high)
+    peak_f, peak_m = bin_peaks_by_frequency(band_f, band_m, bin_hz)
+    if len(peak_f) >= 5:
+        shape = classify_curve_shape(peak_f, peak_m, r2_threshold)
+    else:
+        shape = {"r2_quadratic": np.nan, "concavity": None, "label": "Not enough data"}
+    band_good = shape["label"] == "Parabolic" and (
+        not require_inverted or (shape["concavity"] or "").startswith("downward")
+    )
+
+    scan = scan_sub_bands(raw_freqs, raw_mags, sub_band_width, bin_hz, r2_threshold) if scan_on else []
+    failed = [r for r in scan if r["status"] == "FAIL"]
+    is_good = band_good and not failed
+    if failed:
+        verdict = f"Bad weld: R² < {r2_threshold:g} in {len(failed)} sub-band(s)"
+    elif band_good:
+        verdict = "Good weld (inverted parabola)"
+    else:
+        verdict = shape["label"]
+    return {"band_f": band_f, "band_m": band_m, "peak_f": peak_f, "peak_m": peak_m,
+            "shape": shape, "band_good": band_good, "is_good": is_good,
+            "scan": scan, "failed": failed, "verdict": verdict}
 
 
 def segment_into_windows(df: pd.DataFrame, window_seconds: float):
@@ -435,21 +582,31 @@ if live_source_mode == "Single file":
         value=r"C:\Users\<you>\Desktop\WeldLogs\09_57_37.txt",
     )
     folder_path = None
+    settle_seconds = 5  # unused in Single file mode
 else:
     file_path = None
     folder_path = st.sidebar.text_input(
         "Folder to watch",
         placeholder=r"C:\Users\<you>\Desktop\WeldLogs",
     )
+    settle_seconds = st.sidebar.number_input(
+        "Treat a file as finished after it hasn't changed for (s)", value=5, min_value=1,
+        help="The newest .txt is analysed as ONE complete window, whatever its length (299 s, "
+             "300 s, 420 s...), once it has stopped being written to for this long. This stops "
+             "a file that is still being saved from being analysed half-written.",
+    )
     st.sidebar.caption(
-        "Checked every 'Poll interval' below. The app reads whichever .txt file in this "
-        "folder was modified most recently, and switches to a newer one automatically the "
-        "moment it shows up — each file's completed windows are analyzed and added to the "
-        "history log below in turn. A file that's replaced before it reaches a full window "
-        "is dropped, not analyzed."
+        "Checked every 'Poll interval' below. The newest .txt in this folder (by modified time) "
+        "is analysed as a whole file as soon as it has stopped changing — it does not wait for "
+        "any fixed number of seconds. Each new file is analysed in turn and added to the "
+        "history log. 'Window length' below applies to Single file mode only."
     )
 sampling_rate = st.sidebar.number_input("Sampling rate (Hz)", value=1000, min_value=1)
-window_seconds = st.sidebar.number_input("Window length (s)", value=300, min_value=1)
+window_seconds = st.sidebar.number_input(
+    "Window length (s)", value=300, min_value=1,
+    help="Single file mode and Manual Data Entry cut data into windows of this length. "
+         "Folder mode ignores it: each file is analysed whole, whatever its length.",
+)
 fft_low = st.sidebar.number_input("FFT band low (Hz)", value=100.0)
 fft_high = st.sidebar.number_input("FFT band high (Hz)", value=150.0)
 peak_bin_hz = st.sidebar.number_input("Peak-envelope bin width (Hz)", value=1.0, min_value=0.1, step=0.5)
@@ -458,6 +615,16 @@ st.sidebar.caption("Shape classification band (independent of the FFT band above
 shape_band_low = st.sidebar.number_input("Shape band low (Hz)", value=100.0)
 shape_band_high = st.sidebar.number_input("Shape band high (Hz)", value=120.0)
 require_inverted = st.sidebar.checkbox("Only count downward/inverted parabola as 'good weld'", value=True)
+scan_sub_bands_on = st.sidebar.checkbox(
+    "Check R² of every sub-band across the whole spectrum", value=True,
+    help="Splits the spectrum from 0 Hz up to half the sampling rate into sub-bands, fits a peak envelope "
+         "to each, and flags the weld as BAD if R² is below the threshold in ANY of them. If none fail, "
+         "the shape band above (e.g. 100-120 Hz) decides, as before.",
+)
+sub_band_hz = st.sidebar.number_input(
+    "Sub-band width (Hz)", value=20.0, min_value=1.0, step=5.0, disabled=not scan_sub_bands_on,
+    help="Each sub-band needs at least 5 peak-envelope bins, so width must be >= 5 x the bin width.",
+)
 peak_prominence_pct = st.sidebar.slider("Harmonic peak prominence (% of peak)", 1, 50, 10)
 poll_seconds = st.sidebar.number_input("Poll interval (s)", value=3, min_value=1)
 auto_refresh = st.sidebar.checkbox("Auto-poll for new data", value=True)
@@ -474,9 +641,10 @@ export_folder = st.sidebar.text_input(
     disabled=not export_enabled,
 )
 st.sidebar.caption(
-    "A local folder on the machine running this app — not a cloud link. Saves 4 PNGs "
-    "(time series, FFT, distribution, peak-envelope/shape) each time a live-stream window "
-    "finishes, filenamed by real export time + the window's elapsed-second range. "
+    "A local folder on the machine running this app — not a cloud link. Each time a live "
+    "window is analysed it saves 4 PNGs (time series, FFT, distribution, peak-envelope/shape) "
+    "plus one metrics .txt (time-series metrics, FFT diagnostics, shape verdict). Files are "
+    "named after the SOURCE file (e.g. 09_57_37_POWER_0-299s_fft.png), not the analysis time. "
     "Manual Data Entry is not auto-exported."
 )
 if export_enabled and not export_folder.strip():
@@ -490,11 +658,13 @@ if st.sidebar.button(reset_label):
     st.session_state.window_start = 0.0
     st.session_state.current_window = None
     st.session_state.tracked_file = None
+    st.session_state.last_analyzed_sig = None
     st.session_state.processed_log = []
 
 for key, default in [
     ("byte_offset", 0),
     ("tracked_file", None),
+    ("last_analyzed_sig", None),
     ("buffer", pd.DataFrame(columns=COLUMNS)),
     ("window_start", 0.0),
     ("current_window", None),
@@ -507,9 +677,139 @@ for key, default in [
     if key not in st.session_state:
         st.session_state[key] = default
 
-# --- in Folder mode, figure out which file we should be tailing this render ---
-live_fetch_error = ""
+def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, title_suffix: str = "") -> None:
+    """Peak-envelope plot, shape metrics, whole-spectrum sub-band table and the good/bad banner.
+    Used by both the live window and the manual window so they always apply the same rule."""
+    st.subheader(f"Peak Envelope & Shape Classification{title_suffix}")
+    st.caption(f"Shape band {shape_band_low:g}–{shape_band_high:g} Hz"
+               + (f"; every {sub_band_hz:g} Hz sub-band of the whole spectrum is also checked — any sub-band "
+                  f"with R² below {shape_r2_threshold:g} makes the verdict BAD." if scan_sub_bands_on
+                  else "; sub-band scan is off, so only this band decides."))
+    try:
+        info = assess_shape(raw_freqs, raw_mags, shape_band_low, shape_band_high, peak_bin_hz,
+                            shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz)
+        shape, failed, scan = info["shape"], info["failed"], info["scan"]
+
+        if len(info["peak_f"]) < 5:
+            st.info("Not enough bins in the shape band for analysis — widen the shape band or shrink the bin width.")
+        else:
+            st.plotly_chart(
+                plot_peak_envelope_on_fft(info["band_f"], info["band_m"], info["peak_f"], info["peak_m"], channel,
+                                           shape_band_low, shape_band_high, peak_bin_hz),
+                width="stretch",
+            )
+        scols = st.columns(3)
+        scols[0].metric("R² (shape band)", f"{shape['r2_quadratic']:.3f}" if not np.isnan(shape["r2_quadratic"]) else "N/A")
+        scols[1].metric("Concavity", shape["concavity"] or "N/A")
+        scols[2].metric("Shape", "Inverted parabola" if info["band_good"] else shape["label"])
+
+        if scan_sub_bands_on:
+            checked = [r for r in scan if r["status"] != "Not enough bins"]
+            if not checked:
+                st.warning("Sub-band scan is on but no sub-band has 5+ envelope bins — widen the sub-band "
+                           "width or shrink the peak-envelope bin width. The scan is NOT contributing to the verdict.")
+            else:
+                st.markdown(f"**Whole-spectrum sub-band R²** — {len(checked)} checked, {len(failed)} below threshold")
+                fig = go.Figure(go.Bar(
+                    x=[r["band"] for r in scan], y=[None if np.isnan(r["r2"]) else r["r2"] for r in scan],
+                    marker_color=["#d62728" if r["status"] == "FAIL" else "#2ca02c" for r in scan]))
+                fig.add_hline(y=shape_r2_threshold, line_dash="dash", annotation_text="threshold")
+                fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="R²", xaxis_title="Sub-band")
+                st.plotly_chart(fig, width="stretch")
+                with st.expander("Sub-band table"):
+                    st.dataframe(pd.DataFrame([{"Sub-band": r["band"], "R²": None if np.isnan(r["r2"]) else round(r["r2"], 3),
+                                                "Status": r["status"]} for r in scan]), width="stretch", hide_index=True)
+
+        if failed:
+            st.error(f"**Bad weld** — R² below {shape_r2_threshold:g} in {len(failed)} sub-band(s): "
+                     + ", ".join(r["band"] for r in failed) + ".")
+        elif info["band_good"]:
+            st.success(f"Shape: inverted parabola ({shape['concavity']})"
+                       + (" and no sub-band below threshold" if scan_sub_bands_on else "")
+                       + " → heuristic reads as **possible good weld**.")
+        elif shape["label"] == "No clear shape":
+            st.warning("Shape: no clear fit → heuristic reads as **possible bad weld**.")
+        elif shape["label"] == "Parabolic":
+            st.info(f"Shape: parabolic, but {shape['concavity']} — not inverted, so it doesn't satisfy the good-weld rule as specified.")
+        else:
+            st.info(f"Shape: {shape['label']} — doesn't match the good-weld rule.")
+        st.caption(
+            "⚠️ Inverted-parabola-equals-good-weld is a heuristic rule you specified, not something "
+            "validated against known weld outcomes here. Check it against a batch of welds with "
+            "**confirmed** good/bad results before using this as an actual accept/reject gate."
+        )
+    except Exception as e:
+        st.error(f"Shape classification failed: {e}")
+
+
+MIN_ROWS_TO_ANALYZE = 10   # a file with fewer data rows than this can't give a meaningful FFT
+
+
+def finalize_window(window_df: pd.DataFrame, source_file: str) -> None:
+    """Run once for every window the live stream completes — in Folder mode that is one whole
+    file, in Single file mode one window_seconds slice: make it the on-screen window, add it to
+    the history log, and (if enabled) write the PNGs and the metrics .txt, all named after the
+    source file. Manual Data Entry is untouched by design."""
+    st.session_state.current_window = window_df
+
+    w_start, w_end = window_df["Time"].min(), window_df["Time"].max()
+    raw_f, raw_m = compute_fft_for_channel(window_df, channel, sampling_rate)
+    fft_f, fft_m = mask_band(raw_f, raw_m, fft_low, fft_high)
+    info = assess_shape(raw_f, raw_m, shape_band_low, shape_band_high, peak_bin_hz,
+                        shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz)
+    shape = info["shape"]
+    ts_metrics = compute_metrics(window_df[channel])
+
+    st.session_state.processed_log.insert(0, {
+        "Analyzed at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "Source file": os.path.basename(source_file) if source_file else "(unknown)",
+        "Window (s)": f"{fmt_seconds(w_start)}–{fmt_seconds(w_end)}",
+        "Rows": len(window_df),
+        "Channel": channel,
+        "Verdict": info["verdict"],
+        "R2": round(shape["r2_quadratic"], 3) if not np.isnan(shape["r2_quadratic"]) else None,
+        "Failed sub-bands": (", ".join(r["band"] for r in info["failed"]) or "none") if scan_sub_bands_on else "scan off",
+        "Mean": round(ts_metrics["Mean"], 3) if not np.isnan(ts_metrics["Mean"]) else None,
+    })
+
+    if not (export_enabled and export_folder.strip()):
+        return
+
+    export_results = []
+    # metrics .txt first: it needs no browser, so it is saved even if PNG export fails
+    fft_diag = compute_fft_diagnostics(fft_f, fft_m, peak_prominence_pct / 100)
+    export_results.append(("Metrics .txt", *export_metrics_txt(
+        export_folder, source_file, channel, w_start, w_end, len(window_df), ts_metrics, fft_diag, info,
+        {"sampling_rate": sampling_rate, "fft_low": fft_low, "fft_high": fft_high,
+         "shape_band_low": shape_band_low, "shape_band_high": shape_band_high,
+         "r2_threshold": shape_r2_threshold, "scan_on": scan_sub_bands_on, "sub_band_hz": sub_band_hz})))
+
+    export_results.append(("Time series", *export_plot_png(
+        plot_timeseries(window_df, channel), export_folder, source_file, channel, w_start, w_end, "timeseries")))
+    export_results.append(("FFT", *export_plot_png(
+        plot_fft(fft_f, fft_m, channel, fft_low, fft_high),
+        export_folder, source_file, channel, w_start, w_end, "fft")))
+    export_results.append(("Distribution", *export_plot_png(
+        plot_distribution(window_df, channel), export_folder, source_file, channel, w_start, w_end, "distribution")))
+    if len(info["peak_f"]) >= 5:
+        shape_fig = plot_peak_envelope_on_fft(
+            info["band_f"], info["band_m"], info["peak_f"], info["peak_m"], channel,
+            shape_band_low, shape_band_high, peak_bin_hz)
+        export_results.append(("Peak-envelope/shape", *export_plot_png(
+            shape_fig, export_folder, source_file, channel, w_start, w_end, "shape")))
+    else:
+        export_results.append(("Peak-envelope/shape", False,
+                               "Skipped — not enough bins in the shape band for this window"))
+
+    st.session_state.last_export_results = export_results
+    st.session_state.last_export_time = datetime.now()
+
+
+live_fetch_error = ""   # shown as a red error
+live_status = ""        # shown as a neutral info line (e.g. "waiting for the file to finish")
+
 if live_source_mode == "Folder (watch for newest .txt)":
+    # --- Folder mode: the newest .txt is analysed as ONE whole window, whatever its length ---
     folder_clean = (folder_path or "").strip()
     if not folder_clean:
         live_fetch_error = "Enter a folder path above to start watching for files."
@@ -519,104 +819,62 @@ if live_source_mode == "Folder (watch for newest .txt)":
         latest_file = find_latest_txt_file(folder_clean)
         if latest_file is None:
             live_fetch_error = f"No .txt files in '{folder_clean}' yet."
-        elif latest_file != st.session_state.tracked_file:
-            # A newer file has appeared (by modified time) — switch to it from byte 0.
-            # Any partial, sub-window data left in the buffer from the previous file is
-            # dropped here, not analyzed, since it never completed a full window.
-            st.session_state.tracked_file = latest_file
-            st.session_state.byte_offset = 0
-            st.session_state.buffer = pd.DataFrame(columns=COLUMNS)
-            st.session_state.window_start = 0.0
-            st.session_state.current_window = None
-    file_path = st.session_state.tracked_file
-
-# --- ingest whatever is new since last poll ---
-if file_path:
-    new_df, st.session_state.byte_offset = read_new_rows(file_path, st.session_state.byte_offset)
-else:
-    new_df = pd.DataFrame(columns=COLUMNS)
-if not new_df.empty:
-    st.session_state.buffer = _coerce_numeric(
-        pd.concat([st.session_state.buffer, new_df], ignore_index=True)
-    )
-
-# --- advance the window if a full window_seconds span is now available ---
-window_end = st.session_state.window_start + window_seconds
-buf = st.session_state.buffer
-window_ready = (not buf.empty) and (buf["Time"].max() >= window_end)
-
-if window_ready:
-    mask = (buf["Time"] >= st.session_state.window_start) & (buf["Time"] < window_end)
-    st.session_state.current_window = buf.loc[mask].copy()
-    st.session_state.buffer = buf.loc[buf["Time"] >= window_end].copy()
-
-    # --- log this window's verdict, exactly once, the moment it completes — this is
-    # what builds the running history as the app works through a folder of files one
-    # by one (this block only runs on a window transition, not on every poll) ---
-    w_log = st.session_state.current_window
-    log_raw_f, log_raw_m = compute_fft_for_channel(w_log, channel, sampling_rate)
-    log_shape_f, log_shape_m = mask_band(log_raw_f, log_raw_m, shape_band_low, shape_band_high)
-    log_peak_f, log_peak_m = bin_peaks_by_frequency(log_shape_f, log_shape_m, peak_bin_hz)
-    if len(log_peak_f) >= 5:
-        log_shape = classify_curve_shape(log_peak_f, log_peak_m, shape_r2_threshold)
-    else:
-        log_shape = {"r2_quadratic": np.nan, "concavity": None, "label": "Not enough data"}
-    log_is_good = log_shape["label"] == "Parabolic" and (
-        not require_inverted or (log_shape["concavity"] or "").startswith("downward")
-    )
-    log_metrics = compute_metrics(w_log[channel])
-    st.session_state.processed_log.insert(0, {
-        "Analyzed at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "Source file": os.path.basename(file_path) if file_path else "(unknown)",
-        "Window (s)": f"{w_log['Time'].min():.0f}–{w_log['Time'].max():.0f}",
-        "Channel": channel,
-        "Verdict": "Good weld (inverted parabola)" if log_is_good else log_shape["label"],
-        "R2": round(log_shape["r2_quadratic"], 3) if not np.isnan(log_shape["r2_quadratic"]) else None,
-        "Mean": round(log_metrics["Mean"], 3) if not np.isnan(log_metrics["Mean"]) else None,
-    })
-
-    # --- auto-export, exactly once per completed window (this block only runs on a
-    # window transition, not on every poll) — Manual Data Entry is untouched by design ---
-    if export_enabled and export_folder.strip():
-        w_export = st.session_state.current_window
-        w_start, w_end = w_export["Time"].min(), w_export["Time"].max()
-        export_results = []
-
-        ts_fig = plot_timeseries(w_export, channel)
-        export_results.append(("Time series", *export_plot_png(
-            ts_fig, export_folder, channel, w_start, w_end, "timeseries")))
-
-        raw_f, raw_m = compute_fft_for_channel(w_export, channel, sampling_rate)
-        fft_f, fft_m = mask_band(raw_f, raw_m, fft_low, fft_high)
-        fft_fig = plot_fft(fft_f, fft_m, channel, fft_low, fft_high)
-        export_results.append(("FFT", *export_plot_png(
-            fft_fig, export_folder, channel, w_start, w_end, "fft")))
-
-        dist_fig = plot_distribution(w_export, channel)
-        export_results.append(("Distribution", *export_plot_png(
-            dist_fig, export_folder, channel, w_start, w_end, "distribution")))
-
-        shape_f, shape_m = mask_band(raw_f, raw_m, shape_band_low, shape_band_high)
-        peak_f, peak_m = bin_peaks_by_frequency(shape_f, shape_m, peak_bin_hz)
-        if len(peak_f) >= 5:
-            shape_fig = plot_peak_envelope_on_fft(
-                shape_f, shape_m, peak_f, peak_m, channel, shape_band_low, shape_band_high, peak_bin_hz)
-            export_results.append(("Peak-envelope/shape", *export_plot_png(
-                shape_fig, export_folder, channel, w_start, w_end, "shape")))
         else:
-            export_results.append(("Peak-envelope/shape", False,
-                                    "Skipped — not enough bins in the shape band for this window"))
+            st.session_state.tracked_file = latest_file
+            try:
+                stat = os.stat(latest_file)
+                sig = (latest_file, stat.st_size, stat.st_mtime_ns)
+                age = time.time() - stat.st_mtime
+            except OSError as e:
+                sig, age = None, 0.0
+                live_fetch_error = f"Could not read '{os.path.basename(latest_file)}': {e}"
+            if sig is not None and sig != st.session_state.last_analyzed_sig:
+                if age < settle_seconds:
+                    live_status = (f"'{os.path.basename(latest_file)}' is still being written — "
+                                   f"analysing it once it has been unchanged for {settle_seconds}s "
+                                   f"({settle_seconds - age:.0f}s to go).")
+                else:
+                    whole_df, _ = read_new_rows(latest_file, 0)
+                    whole_df = _coerce_numeric(whole_df).dropna(subset=["Time"]) if not whole_df.empty else whole_df
+                    st.session_state.last_analyzed_sig = sig   # never re-analyse this exact file state
+                    if len(whole_df) < MIN_ROWS_TO_ANALYZE:
+                        live_fetch_error = (f"'{os.path.basename(latest_file)}' has only {len(whole_df)} data "
+                                            f"row(s) — skipped (need at least {MIN_ROWS_TO_ANALYZE}).")
+                    else:
+                        finalize_window(whole_df.reset_index(drop=True), latest_file)
+    file_path = st.session_state.tracked_file
+else:
+    # --- Single file mode: tail one growing log file and cut it into window_seconds windows ---
+    if file_path:
+        new_df, st.session_state.byte_offset = read_new_rows(file_path, st.session_state.byte_offset)
+    else:
+        new_df = pd.DataFrame(columns=COLUMNS)
+    if not new_df.empty:
+        st.session_state.buffer = _coerce_numeric(
+            pd.concat([st.session_state.buffer, new_df], ignore_index=True)
+        )
 
-        st.session_state.last_export_results = export_results
-        st.session_state.last_export_time = datetime.now()
+    window_end = st.session_state.window_start + window_seconds
+    buf = st.session_state.buffer
+    # Tolerance of 1.5 sample periods: a log whose last sample is 299.999 s (not 300.000 s) must still
+    # complete a 300 s window instead of waiting forever for a sample that is never written.
+    sample_tol = 1.5 / sampling_rate
+    if (not buf.empty) and (buf["Time"].max() >= window_end - sample_tol):
+        mask = (buf["Time"] >= st.session_state.window_start) & (buf["Time"] < window_end)
+        window_df = buf.loc[mask].copy()
+        st.session_state.buffer = buf.loc[buf["Time"] >= window_end].copy()
+        finalize_window(window_df, file_path)
+        st.session_state.window_start = window_end
 
-    st.session_state.window_start = window_end
+window_end = st.session_state.window_start + window_seconds
 
 # ---------------------------------------------------------------------------
 # Render
 # ---------------------------------------------------------------------------
 st.title("Sensor Stream Monitor")
-st.caption(f"Channel: **{channel}** · Window: **{window_seconds}s** · Nominal sampling: **{sampling_rate} Hz**")
+window_caption = ("whole file (any length)" if live_source_mode == "Folder (watch for newest .txt)"
+                  else f"{window_seconds}s")
+st.caption(f"Channel: **{channel}** · Window: **{window_caption}** · Nominal sampling: **{sampling_rate} Hz**")
 
 if st.session_state.processed_log:
     st.subheader("Processed Windows (history)")
@@ -668,40 +926,8 @@ if w is not None and not w.empty:
     except Exception as e:
         st.error(f"FFT diagnostics failed: {e}")
 
-    st.subheader("Peak Envelope & Shape Classification")
-    st.caption(f"Scoped to {shape_band_low:g}–{shape_band_high:g} Hz — independent of the {fft_low:g}–{fft_high:g} Hz FFT band above.")
-    try:
-        shape_freqs, shape_mags = mask_band(raw_freqs, raw_mags, shape_band_low, shape_band_high)
-        peak_freqs, peak_mags = bin_peaks_by_frequency(shape_freqs, shape_mags, peak_bin_hz)
-        if len(peak_freqs) < 5:
-            st.info("Not enough bins in the shape band for analysis — widen the shape band or shrink the bin width.")
-        else:
-            st.plotly_chart(
-                plot_peak_envelope_on_fft(shape_freqs, shape_mags, peak_freqs, peak_mags, channel,
-                                           shape_band_low, shape_band_high, peak_bin_hz),
-                width="stretch",
-            )
-            shape = classify_curve_shape(peak_freqs, peak_mags, shape_r2_threshold)
-            is_good = shape["label"] == "Parabolic" and (not require_inverted or (shape["concavity"] or "").startswith("downward"))
-            scols = st.columns(3)
-            scols[0].metric("R² (quadratic fit)", f"{shape['r2_quadratic']:.3f}" if not np.isnan(shape['r2_quadratic']) else "N/A")
-            scols[1].metric("Concavity", shape["concavity"] or "N/A")
-            scols[2].metric("Shape", "Inverted parabola" if is_good else shape["label"])
-            if is_good:
-                st.success(f"Shape: inverted parabola ({shape['concavity']}) → heuristic reads as **possible good weld**.")
-            elif shape["label"] == "No clear shape":
-                st.warning("Shape: no clear fit → heuristic reads as **possible bad weld**.")
-            elif shape["label"] == "Parabolic":
-                st.info(f"Shape: parabolic, but {shape['concavity']} — not inverted, so it doesn't satisfy the good-weld rule as specified.")
-            else:
-                st.info(f"Shape: {shape['label']} — doesn't match the good-weld rule.")
-            st.caption(
-                "⚠️ Inverted-parabola-equals-good-weld is a heuristic rule you specified, not something "
-                "validated against known weld outcomes here. Check it against a batch of welds with "
-                "**confirmed** good/bad results before using this as an actual accept/reject gate."
-            )
-    except Exception as e:
-        st.error(f"Shape classification failed: {e}")
+    render_shape_panel(raw_freqs, raw_mags)
+
 
     st.subheader("Time-Series Metrics")
     try:
@@ -719,6 +945,9 @@ if w is not None and not w.empty:
         file_name=f"window_{w['Time'].min():.0f}_{w['Time'].max():.0f}s.csv",
         mime="text/csv",
     )
+elif live_source_mode == "Folder (watch for newest .txt)":
+    if not live_fetch_error and not live_status:
+        st.info("Watching the folder — the newest .txt will be analysed as soon as it has stopped changing.")
 else:
     buffered = len(st.session_state.buffer)
     latest_t = st.session_state.buffer["Time"].max() if buffered else 0.0
@@ -728,6 +957,8 @@ else:
         f"({window_end - latest_t:.1f}s of data still needed)."
     )
 
+if live_status:
+    st.info(live_status)
 if live_fetch_error:
     st.error(f"{live_fetch_error} (will check again in {poll_seconds}s)")
 
@@ -736,9 +967,8 @@ if live_source_mode == "Single file":
 else:
     tracked = st.session_state.tracked_file
     tracked_display = os.path.basename(tracked) if tracked else "none yet"
-    st.caption(f"Watching: **{folder_path or '(no folder set)'}** · currently reading: "
-               f"**{tracked_display}** · offset {st.session_state.byte_offset:,} bytes · "
-               f"checking every {poll_seconds}s")
+    st.caption(f"Watching: **{folder_path or '(no folder set)'}** · newest file: "
+               f"**{tracked_display}** · checking every {poll_seconds}s")
 
 st.divider()
 
@@ -849,43 +1079,8 @@ if not manual_df.empty:
     except Exception as e:
         st.error(f"FFT diagnostics failed: {e}")
 
-    st.subheader("Peak Envelope & Shape Classification (manual window)")
-    st.caption(f"Scoped to {shape_band_low:g}–{shape_band_high:g} Hz — independent of the {fft_low:g}–{fft_high:g} Hz FFT band above.")
-    try:
-        manual_shape_freqs, manual_shape_mags = mask_band(manual_raw_freqs, manual_raw_mags, shape_band_low, shape_band_high)
-        manual_peak_freqs, manual_peak_mags = bin_peaks_by_frequency(manual_shape_freqs, manual_shape_mags, peak_bin_hz)
-        if len(manual_peak_freqs) < 5:
-            st.info("Not enough bins in the shape band for analysis — widen the shape band or shrink the bin width.")
-        else:
-            st.plotly_chart(
-                plot_peak_envelope_on_fft(manual_shape_freqs, manual_shape_mags, manual_peak_freqs, manual_peak_mags,
-                                           channel, shape_band_low, shape_band_high, peak_bin_hz),
-                width="stretch",
-            )
-            manual_shape = classify_curve_shape(manual_peak_freqs, manual_peak_mags, shape_r2_threshold)
-            manual_is_good = manual_shape["label"] == "Parabolic" and (
-                not require_inverted or (manual_shape["concavity"] or "").startswith("downward")
-            )
-            mscols = st.columns(3)
-            mscols[0].metric("R² (quadratic fit)",
-                              f"{manual_shape['r2_quadratic']:.3f}" if not np.isnan(manual_shape['r2_quadratic']) else "N/A")
-            mscols[1].metric("Concavity", manual_shape["concavity"] or "N/A")
-            mscols[2].metric("Shape", "Inverted parabola" if manual_is_good else manual_shape["label"])
-            if manual_is_good:
-                st.success(f"Shape: inverted parabola ({manual_shape['concavity']}) → heuristic reads as **possible good weld**.")
-            elif manual_shape["label"] == "No clear shape":
-                st.warning("Shape: no clear fit → heuristic reads as **possible bad weld**.")
-            elif manual_shape["label"] == "Parabolic":
-                st.info(f"Shape: parabolic, but {manual_shape['concavity']} — not inverted, so it doesn't satisfy the good-weld rule as specified.")
-            else:
-                st.info(f"Shape: {manual_shape['label']} — doesn't match the good-weld rule.")
-            st.caption(
-                "⚠️ Inverted-parabola-equals-good-weld is a heuristic rule you specified, not something "
-                "validated against known weld outcomes here. Check it against a batch of welds with "
-                "**confirmed** good/bad results before using this as an actual accept/reject gate."
-            )
-    except Exception as e:
-        st.error(f"Shape classification failed: {e}")
+    render_shape_panel(manual_raw_freqs, manual_raw_mags, " (manual window)")
+
 
     st.subheader("Time-Series Metrics (manual window)")
     try:
