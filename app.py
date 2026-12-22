@@ -67,20 +67,21 @@ def _coerce_numeric(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def find_latest_txt_file(folder: str) -> str | None:
-    """Return the full path of the 2nd most recently MODIFIED .txt file directly inside
-    `folder` (subfolders are not searched), or None if the folder doesn't exist or
-    holds fewer than 2 .txt files."""
+def find_latest_txt_file(folder: str, nth_newest: int = 1) -> str | None:
+    """Return the full path of the nth most recently MODIFIED .txt file directly inside
+    `folder` (1 = latest, 2 = 2nd latest; subfolders are not searched), or None if the
+    folder doesn't exist or holds fewer than `nth_newest` .txt files."""
     if not folder or not os.path.isdir(folder):
         return None
     candidates = [
         os.path.join(folder, name) for name in os.listdir(folder)
         if name.lower().endswith(".txt") and os.path.isfile(os.path.join(folder, name))
     ]
-    if len(candidates) < 2:
+    if len(candidates) < nth_newest:
         return None
     candidates.sort(key=os.path.getmtime, reverse=True)
-    return candidates[1]
+    return candidates[nth_newest - 1]
+
 
 
 
@@ -575,23 +576,30 @@ live_source_mode = st.sidebar.radio(
     ["Single file", "Folder (watch for newest .txt)"],
     horizontal=True,
     index=1,
-)
-if live_source_mode == "Single file":
+)if live_source_mode == "Single file":
     file_path = st.sidebar.text_input(
         "Log file path",
         value=r"C:\Users\<you>\Desktop\WeldLogs\09_57_37.txt",
     )
     folder_path = None
     settle_seconds = 5  # unused in Single file mode
+    nth_newest = 1      # unused in Single file mode
 else:
     file_path = None
     folder_path = st.sidebar.text_input(
         "Folder to watch",
         placeholder=r"C:\Users\<you>\Desktop\WeldLogs",
     )
+    folder_file_choice = st.sidebar.radio(
+        "File to analyze",
+        ["Latest modified", "2nd latest modified"],
+        horizontal=True,
+        index=1,  # defaults to "2nd latest modified"; change to 0 for "Latest modified"
+    )
+    nth_newest = 1 if folder_file_choice == "Latest modified" else 2
     settle_seconds = st.sidebar.number_input(
         "Treat a file as finished after it hasn't changed for (s)", value=5, min_value=1,
-        help="The newest .txt is analysed as ONE complete window, whatever its length (299 s, "
+        help="The selected .txt is analysed as ONE complete window, whatever its length (299 s, "
              "300 s, 420 s...), once it has stopped being written to for this long. This stops "
              "a file that is still being saved from being analysed half-written.",
     )
@@ -816,9 +824,12 @@ if live_source_mode == "Folder (watch for newest .txt)":
     elif not os.path.isdir(folder_clean):
         live_fetch_error = f"'{folder_clean}' is not a folder this machine can see."
     else:
-        latest_file = find_latest_txt_file(folder_clean)
+        latest_file = find_latest_txt_file(folder_clean, nth_newest=nth_newest)
         if latest_file is None:
-            live_fetch_error = f"No .txt files in '{folder_clean}' yet."
+            if nth_newest == 1:
+                live_fetch_error = f"No .txt files in '{folder_clean}' yet."
+            else:
+                live_status = f"Waiting for at least 2 .txt files in '{folder_clean}' (will analyze the 2nd latest)."
         else:
             st.session_state.tracked_file = latest_file
             try:
@@ -967,8 +978,10 @@ if live_source_mode == "Single file":
 else:
     tracked = st.session_state.tracked_file
     tracked_display = os.path.basename(tracked) if tracked else "none yet"
-    st.caption(f"Watching: **{folder_path or '(no folder set)'}** · newest file: "
+    target_label = "latest file" if nth_newest == 1 else "2nd latest file"
+    st.caption(f"Watching: **{folder_path or '(no folder set)'}** · {target_label}: "
                f"**{tracked_display}** · checking every {poll_seconds}s")
+
 
 st.divider()
 
