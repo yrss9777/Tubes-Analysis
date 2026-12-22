@@ -68,20 +68,20 @@ def _coerce_numeric(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def find_latest_txt_file(folder: str) -> str | None:
-    """Return the full path of the most recently MODIFIED .txt file directly inside
+    """Return the full path of the 2nd most recently MODIFIED .txt file directly inside
     `folder` (subfolders are not searched), or None if the folder doesn't exist or
-    holds no .txt files yet. 'Most recent' is judged by filesystem modification time,
-    not filename — so this works whether the acquisition software timestamps its
-    filenames or not."""
+    holds fewer than 2 .txt files."""
     if not folder or not os.path.isdir(folder):
         return None
     candidates = [
         os.path.join(folder, name) for name in os.listdir(folder)
         if name.lower().endswith(".txt") and os.path.isfile(os.path.join(folder, name))
     ]
-    if not candidates:
+    if len(candidates) < 2:
         return None
-    return max(candidates, key=os.path.getmtime)
+    candidates.sort(key=os.path.getmtime, reverse=True)
+    return candidates[1]
+
 
 
 def read_new_rows(path: str, offset: int) -> tuple[pd.DataFrame, int]:
