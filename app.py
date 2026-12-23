@@ -576,7 +576,8 @@ live_source_mode = st.sidebar.radio(
     ["Single file", "Folder (watch for newest .txt)"],
     horizontal=True,
     index=1,
-)if live_source_mode == "Single file":
+)
+if live_source_mode == "Single file":
     file_path = st.sidebar.text_input(
         "Log file path",
         value=r"C:\Users\<you>\Desktop\WeldLogs\09_57_37.txt",
@@ -618,13 +619,13 @@ window_seconds = st.sidebar.number_input(
 fft_low = st.sidebar.number_input("FFT band low (Hz)", value=100.0)
 fft_high = st.sidebar.number_input("FFT band high (Hz)", value=150.0)
 peak_bin_hz = st.sidebar.number_input("Peak-envelope bin width (Hz)", value=1.0, min_value=0.1, step=0.5)
-shape_r2_threshold = st.sidebar.slider("Parabola shape fit threshold (R²)", 0.30, 0.95, 0.70, step=0.05)
+shape_r2_threshold = st.sidebar.slider("Parabola shape fit threshold (R²)", 0.30, 0.95, 0.95, step=0.05)
 st.sidebar.caption("Shape classification band (independent of the FFT band above):")
 shape_band_low = st.sidebar.number_input("Shape band low (Hz)", value=100.0)
 shape_band_high = st.sidebar.number_input("Shape band high (Hz)", value=120.0)
 require_inverted = st.sidebar.checkbox("Only count downward/inverted parabola as 'good weld'", value=True)
 scan_sub_bands_on = st.sidebar.checkbox(
-    "Check R² of every sub-band across the whole spectrum", value=True,
+    "Check R² of every sub-band across the whole spectrum", value=False,
     help="Splits the spectrum from 0 Hz up to half the sampling rate into sub-bands, fits a peak envelope "
          "to each, and flags the weld as BAD if R² is below the threshold in ANY of them. If none fail, "
          "the shape band above (e.g. 100-120 Hz) decides, as before.",
@@ -826,6 +827,7 @@ if live_source_mode == "Folder (watch for newest .txt)":
     else:
         latest_file = find_latest_txt_file(folder_clean, nth_newest=nth_newest)
         if latest_file is None:
+            st.session_state.tracked_file = None
             if nth_newest == 1:
                 live_fetch_error = f"No .txt files in '{folder_clean}' yet."
             else:
