@@ -367,7 +367,7 @@ def export_plot_png(fig: go.Figure, folder: str, source_file: str, channel: str,
     filename = export_filename(source_file, channel, window_start, window_end, plot_name, "png")
     full_path = os.path.join(folder, filename)
     try:
-        fig.write_image(full_path, format="png", width=1200, height=700, scale=2, engine="kaleido")
+        fig.write_image(full_path, format="png", width=1200, height=700, scale=2)
         del fig
         return True, full_path
     except Exception as e:
