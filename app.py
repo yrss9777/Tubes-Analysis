@@ -22,12 +22,14 @@ Run:
     streamlit run app.py
 """
 
+# from __future__ import annotations #<-use this line if running the code on python<3.10 
 import os
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 from io import StringIO
+import gc
 
 import numpy as np
 import pandas as pd
@@ -365,7 +367,8 @@ def export_plot_png(fig: go.Figure, folder: str, source_file: str, channel: str,
     filename = export_filename(source_file, channel, window_start, window_end, plot_name, "png")
     full_path = os.path.join(folder, filename)
     try:
-        fig.write_image(full_path, format="png", width=1200, height=700, scale=2)
+        fig.write_image(full_path, format="png", width=1200, height=700, scale=2, engine="kaleido")
+        del fig
         return True, full_path
     except Exception as e:
         return False, (f"PNG export failed ({e}). Plot export needs Google Chrome installed on "
@@ -477,7 +480,8 @@ def scan_sub_bands(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_hz: float, 
 
 def assess_shape(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_low: float, band_high: float,
                  bin_hz: float, r2_threshold: float, require_inverted: bool,
-                 scan_on: bool = False, sub_band_width: float = 20.0) -> dict:
+                 scan_on: bool = False, sub_band_width: float = 20.0,
+                 power_mean: float = np.nan, power_median: float = np.nan) -> dict:
     """The single source of truth for a window's good/bad-weld verdict, so the on-screen panel, the
     history log and the exports can never disagree.
 
@@ -490,19 +494,28 @@ def assess_shape(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_low: float, b
         shape = classify_curve_shape(peak_f, peak_m, r2_threshold)
     else:
         shape = {"r2_quadratic": np.nan, "concavity": None, "label": "Not enough data"}
-    band_good = shape["label"] == "Parabolic" and (
+    r2_val = shape["r2_quadratic"]
+    band_good = not np.isnan(r2_val) and (r2_val >= r2_threshold) and (
         not require_inverted or (shape["concavity"] or "").startswith("downward")
     )
 
     scan = scan_sub_bands(raw_freqs, raw_mags, sub_band_width, bin_hz, r2_threshold) if scan_on else []
     failed = [r for r in scan if r["status"] == "FAIL"]
-    is_good = band_good and not failed
-    if failed:
-        verdict = f"Bad weld: R² < {r2_threshold:g} in {len(failed)} sub-band(s)"
-    elif band_good:
-        verdict = "Good weld (inverted parabola)"
+
+    # --- Power-based Operational Check & R2 Quality Verdict ---
+    if not np.isnan(power_mean) and power_mean < 10:
+        verdict = "Mill isn't Running"
+        is_good = False
+    elif not np.isnan(power_median) and power_median < 10:
+        verdict = "Mill ran partially and doesn't have enough data to Process"
+        is_good = False
+    elif not np.isnan(r2_val) and (r2_val >= r2_threshold) and not failed:
+        verdict = "Good Weld"
+        is_good = True
     else:
-        verdict = shape["label"]
+        verdict = "Bad Weld"
+        is_good = False
+
     return {"band_f": band_f, "band_m": band_m, "peak_f": peak_f, "peak_m": peak_m,
             "shape": shape, "band_good": band_good, "is_good": is_good,
             "scan": scan, "failed": failed, "verdict": verdict}
@@ -595,7 +608,7 @@ else:
         "File to analyze",
         ["Latest modified", "2nd latest modified"],
         horizontal=True,
-        index=1,  # defaults to "2nd latest modified"; change to 0 for "Latest modified"
+        index=0,  # defaults to "2nd latest modified"; change to 0 for "Latest modified"
     )
     nth_newest = 1 if folder_file_choice == "Latest modified" else 2
     settle_seconds = st.sidebar.number_input(
@@ -686,7 +699,9 @@ for key, default in [
     if key not in st.session_state:
         st.session_state[key] = default
 
-def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, title_suffix: str = "") -> None:
+def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, 
+                       power_mean: float = np.nan, power_median: float = np.nan,
+                       title_suffix: str = "") -> None:
     """Peak-envelope plot, shape metrics, whole-spectrum sub-band table and the good/bad banner.
     Used by both the live window and the manual window so they always apply the same rule."""
     st.subheader(f"Peak Envelope & Shape Classification{title_suffix}")
@@ -696,8 +711,10 @@ def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, title_suffix
                   else "; sub-band scan is off, so only this band decides."))
     try:
         info = assess_shape(raw_freqs, raw_mags, shape_band_low, shape_band_high, peak_bin_hz,
-                            shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz)
+                            shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz,
+                            power_mean=power_mean, power_median=power_median)
         shape, failed, scan = info["shape"], info["failed"], info["scan"]
+        verdict = info["verdict"]
 
         if len(info["peak_f"]) < 5:
             st.info("Not enough bins in the shape band for analysis — widen the shape band or shrink the bin width.")
@@ -729,19 +746,17 @@ def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, title_suffix
                     st.dataframe(pd.DataFrame([{"Sub-band": r["band"], "R²": None if np.isnan(r["r2"]) else round(r["r2"], 3),
                                                 "Status": r["status"]} for r in scan]), width="stretch", hide_index=True)
 
-        if failed:
-            st.error(f"**Bad weld** — R² below {shape_r2_threshold:g} in {len(failed)} sub-band(s): "
-                     + ", ".join(r["band"] for r in failed) + ".")
-        elif info["band_good"]:
-            st.success(f"Shape: inverted parabola ({shape['concavity']})"
-                       + (" and no sub-band below threshold" if scan_sub_bands_on else "")
-                       + " → heuristic reads as **possible good weld**.")
-        elif shape["label"] == "No clear shape":
-            st.warning("Shape: no clear fit → heuristic reads as **possible bad weld**.")
-        elif shape["label"] == "Parabolic":
-            st.info(f"Shape: parabolic, but {shape['concavity']} — not inverted, so it doesn't satisfy the good-weld rule as specified.")
+        # --- Updated Alert Banners ---
+        if verdict == "Mill isn't Running":
+            st.error(f"**Mill isn't Running** (POWER Mean = {power_mean:.2f} < 10)")
+        elif verdict == "Mill ran partially and doesn't have enough data to Process":
+            st.warning(f"**Mill ran partially and doesn't have enough data to Process** (POWER Median = {power_median:.2f} < 10)")
+        elif verdict == "Good Weld":
+            st.success(f"**Good Weld** (R² = {shape['r2_quadratic']:.3f} >= {shape_r2_threshold:g})")
         else:
-            st.info(f"Shape: {shape['label']} — doesn't match the good-weld rule.")
+            st.error(f"**Bad Weld** (R² = {shape['r2_quadratic']:.3f} < {shape_r2_threshold:g}" +
+                     (f", {len(failed)} sub-bands failed" if failed else "") + ")")
+
         st.caption(
             "⚠️ Inverted-parabola-equals-good-weld is a heuristic rule you specified, not something "
             "validated against known weld outcomes here. Check it against a batch of welds with "
@@ -749,7 +764,6 @@ def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, title_suffix
         )
     except Exception as e:
         st.error(f"Shape classification failed: {e}")
-
 
 MIN_ROWS_TO_ANALYZE = 10   # a file with fewer data rows than this can't give a meaningful FFT
 
@@ -764,12 +778,19 @@ def finalize_window(window_df: pd.DataFrame, source_file: str) -> None:
     w_start, w_end = window_df["Time"].min(), window_df["Time"].max()
     raw_f, raw_m = compute_fft_for_channel(window_df, channel, sampling_rate)
     fft_f, fft_m = mask_band(raw_f, raw_m, fft_low, fft_high)
+
+    # Compute POWER stats for mill operation checks
+    p_data = window_df["POWER"].dropna() if "POWER" in window_df.columns else pd.Series(dtype=float)
+    p_mean = float(p_data.mean()) if not p_data.empty else np.nan
+    p_median = float(p_data.median()) if not p_data.empty else np.nan
+  
     info = assess_shape(raw_f, raw_m, shape_band_low, shape_band_high, peak_bin_hz,
-                        shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz)
+                        shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz,
+                        power_mean=p_mean, power_median=p_median)
     shape = info["shape"]
     ts_metrics = compute_metrics(window_df[channel])
 
-    st.session_state.processed_log.insert(0, {
+    log_entry = {
         "Analyzed at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "Source file": os.path.basename(source_file) if source_file else "(unknown)",
         "Window (s)": f"{fmt_seconds(w_start)}–{fmt_seconds(w_end)}",
@@ -779,11 +800,32 @@ def finalize_window(window_df: pd.DataFrame, source_file: str) -> None:
         "R2": round(shape["r2_quadratic"], 3) if not np.isnan(shape["r2_quadratic"]) else None,
         "Failed sub-bands": (", ".join(r["band"] for r in info["failed"]) or "none") if scan_sub_bands_on else "scan off",
         "Mean": round(ts_metrics["Mean"], 3) if not np.isnan(ts_metrics["Mean"]) else None,
-    })
+    }
+    st.session_state.processed_log.insert(0, log_entry)
+
+    # KEEP ONLY THE MOST RECENT 100 RECORDS IN MEMORY
+    if len(st.session_state.processed_log) > 100:
+        st.session_state.processed_log = st.session_state.processed_log[:100]
 
     if not (export_enabled and export_folder.strip()):
         return
 
+    try:
+        os.makedirs(export_folder, exist_ok=True)
+        master_csv_path = os.path.join(export_folder, "processed_windows_history.csv")
+        file_exists = os.path.isfile(master_csv_path)
+        
+        # Append the single new record without loading or re-writing the whole CSV
+        pd.DataFrame([log_entry]).to_csv(
+            master_csv_path,
+            mode="a",
+            header=not file_exists,
+            index=False,
+            encoding="utf-8"
+        )
+    except Exception as e:
+        print(f"Warning: Could not update history CSV: {e}")
+  
     export_results = []
     # metrics .txt first: it needs no browser, so it is saved even if PNG export fails
     fft_diag = compute_fft_diagnostics(fft_f, fft_m, peak_prominence_pct / 100)
@@ -812,6 +854,9 @@ def finalize_window(window_df: pd.DataFrame, source_file: str) -> None:
 
     st.session_state.last_export_results = export_results
     st.session_state.last_export_time = datetime.now()
+
+    # Clean up Plotly & Kaleido memory artifacts from heap
+    gc.collect()
 
 
 live_fetch_error = ""   # shown as a red error
@@ -939,7 +984,12 @@ if w is not None and not w.empty:
     except Exception as e:
         st.error(f"FFT diagnostics failed: {e}")
 
-    render_shape_panel(raw_freqs, raw_mags)
+    p_data = w["POWER"].dropna() if "POWER" in w.columns else pd.Series(dtype=float)
+    render_shape_panel(
+        raw_freqs, raw_mags,
+        power_mean=float(p_data.mean()) if not p_data.empty else np.nan,
+        power_median=float(p_data.median()) if not p_data.empty else np.nan,
+    )
 
 
     st.subheader("Time-Series Metrics")
@@ -1094,7 +1144,13 @@ if not manual_df.empty:
     except Exception as e:
         st.error(f"FFT diagnostics failed: {e}")
 
-    render_shape_panel(manual_raw_freqs, manual_raw_mags, " (manual window)")
+    m_p_data = mw["POWER"].dropna() if "POWER" in mw.columns else pd.Series(dtype=float)
+    render_shape_panel(
+        manual_raw_freqs, manual_raw_mags,
+        power_mean=float(m_p_data.mean()) if not m_p_data.empty else np.nan,
+        power_median=float(m_p_data.median()) if not m_p_data.empty else np.nan,
+        title_suffix=" (manual window)",
+    )
 
 
     st.subheader("Time-Series Metrics (manual window)")
