@@ -10,6 +10,7 @@ on:
       - "requirements.txt"
       - "requirements-build.txt"
       - "smoke_export.py"
+      - "natural-capital-img8.png"
       - ".github/workflows/main.yml"
 
 jobs:
@@ -33,7 +34,7 @@ jobs:
       #    runs the .exe needs it too).
       - name: Build with PyInstaller
         run: >
-          pyinstaller --onedir --name SensorStreamMonitor
+          pyinstaller --onedir --name TubeWeldQualityMonitor
           --collect-all streamlit
           --collect-all plotly
           --collect-all scipy
@@ -52,6 +53,7 @@ jobs:
           --copy-metadata choreographer
           --copy-metadata logistro
           --add-data "app.py;."
+          --add-data "natural-capital-img8.png"
           --noconfirm
           launcher.py
 
@@ -65,5 +67,5 @@ jobs:
       - name: Upload build as downloadable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SensorStreamMonitor-windows
-          path: dist/SensorStreamMonitor/
+          name: TubeWeldQualityMonitor-windows
+          path: dist/TubeWeldQualityMonitor/
