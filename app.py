@@ -22,7 +22,7 @@ Run:
     streamlit run app.py
 """
 
-# from __future__ import annotations #<-use this line if running the code on python<3.10 
+from __future__ import annotations #<-use this line if running the code on python<3.10 
 import os
 import time
 import urllib.error
@@ -30,6 +30,8 @@ import urllib.request
 from datetime import datetime
 from io import StringIO
 import gc
+from datetime import timedelta
+import base64
 
 import numpy as np
 import pandas as pd
@@ -50,6 +52,33 @@ MAX_DIST_POINTS = 20000        # KDE gets slow well before 300k points
 # ---------------------------------------------------------------------------
 # Ingestion
 # ---------------------------------------------------------------------------
+def compute_wall_clock_window(source_file: str, duration_sec: float) -> str:
+    """Computes 'HH.MM.SS to HH.MM.SS' from filename timestamp + elapsed seconds."""
+    fname = os.path.basename(source_file) if source_file else ""
+    parts = os.path.splitext(fname)[0].split("_")
+    # Expected format: pda{num}_{Date}_{HH.mm.ss}
+    if len(parts) >= 3:
+        time_str = parts[2]  # e.g., '17.47.47'
+        try:
+            start_dt = datetime.strptime(time_str, "%H.%M.%S")
+            # Round duration up/down to nearest integer second:
+            end_dt = start_dt + timedelta(seconds=int(round(duration_sec)))
+            return f"{start_dt.strftime('%H.%M.%S')} to {end_dt.strftime('%H.%M.%S')}"
+        except Exception:
+            pass
+    return f"0.000 to {duration_sec:.3f} s"
+
+def get_dynamic_export_folder(date_folder: str, verdict: str = "") -> str:
+    # Sanitize verdict string for valid Windows folder naming
+    safe_verdict = (verdict.replace("'", "")
+                           .replace('"', "")
+                           .replace("/", "_")
+                           .replace("\\", "_")
+                           .strip()) if verdict else "Unclassified"
+                           
+    return os.path.join(date_folder, safe_verdict)
+
+
 def _coerce_numeric(df: pd.DataFrame) -> pd.DataFrame:
     """Force every column of `df` back to a proper numeric dtype.
 
@@ -202,14 +231,16 @@ def plot_fft(freqs: np.ndarray, mags: np.ndarray, col: str, low: float, high: fl
     return fig
 
 
-def compute_fft_diagnostics(freqs: np.ndarray, mags: np.ndarray, peak_prominence_frac: float) -> dict:
+#def compute_fft_diagnostics(freqs: np.ndarray, mags: np.ndarray, peak_prominence_frac: float) -> dict:
+def compute_fft_diagnostics(freqs: np.ndarray, mags: np.ndarray) -> dict:
+
     """Spectral entropy, peak-to-noise ratio, envelope smoothness, and harmonic spacing
     variance — all computed on the same masked band the FFT plot shows."""
     result = {
         "Spectral Entropy": np.nan,
         "Peak-to-Noise Ratio (dB)": np.nan,
-        "Envelope Smoothness": np.nan,
-        "Harmonic Spacing Var. (Hz²)": np.nan,
+        #"Envelope Smoothness": np.nan,
+        #"Harmonic Spacing Var. (Hz²)": np.nan,
     }
     if len(mags) < 4 or not np.any(mags > 0):
         return result
@@ -229,20 +260,22 @@ def compute_fft_diagnostics(freqs: np.ndarray, mags: np.ndarray, peak_prominence
     if noise_floor > 0:
         result["Peak-to-Noise Ratio (dB)"] = float(20 * np.log10(peak / noise_floor))
 
-    # Envelope smoothness: fraction of the spectral shape explained by a smooth trend.
-    n = len(mags)
-    window = min(21, n if n % 2 == 1 else n - 1)
-    if window >= 5 and mags.std() > 0:
-        trend = savgol_filter(mags, window_length=window, polyorder=3)
-        residual = mags - trend
-        result["Envelope Smoothness"] = float(np.clip(1 - residual.std() / mags.std(), 0, 1))
+    ###
 
-    # Harmonic spacing variance: variance of the frequency gaps between detected peaks.
-    if peak > 0:
-        peak_idx, _ = find_peaks(mags, prominence=peak_prominence_frac * peak)
-        if len(peak_idx) >= 3:
-            peak_freqs = np.sort(freqs[peak_idx])
-            result["Harmonic Spacing Var. (Hz²)"] = float(np.var(np.diff(peak_freqs)))
+    # Envelope smoothness: fraction of the spectral shape explained by a smooth trend.
+    #n = len(mags)
+    #window = min(21, n if n % 2 == 1 else n - 1)
+    #if window >= 5 and mags.std() > 0:
+    #    trend = savgol_filter(mags, window_length=window, polyorder=3)
+    #    residual = mags - trend
+    #    result["Envelope Smoothness"] = float(np.clip(1 - residual.std() / mags.std(), 0, 1))
+
+    ## Harmonic spacing variance: variance of the frequency gaps between detected peaks.
+    #if peak > 0:
+    #    peak_idx, _ = find_peaks(mags, prominence=peak_prominence_frac * peak)
+    #    if len(peak_idx) >= 3:
+    #        peak_freqs = np.sort(freqs[peak_idx])
+    #        result["Harmonic Spacing Var. (Hz²)"] = float(np.var(np.diff(peak_freqs)))
 
     return result
 
@@ -481,7 +514,7 @@ def scan_sub_bands(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_hz: float, 
 def assess_shape(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_low: float, band_high: float,
                  bin_hz: float, r2_threshold: float, require_inverted: bool,
                  scan_on: bool = False, sub_band_width: float = 20.0,
-                 power_mean: float = np.nan, power_median: float = np.nan) -> dict:
+                 power_idle_ratio: float = 0.0) -> dict:
     """The single source of truth for a window's good/bad-weld verdict, so the on-screen panel, the
     history log and the exports can never disagree.
 
@@ -502,12 +535,10 @@ def assess_shape(raw_freqs: np.ndarray, raw_mags: np.ndarray, band_low: float, b
     scan = scan_sub_bands(raw_freqs, raw_mags, sub_band_width, bin_hz, r2_threshold) if scan_on else []
     failed = [r for r in scan if r["status"] == "FAIL"]
 
-    # --- Power-based Operational Check & R2 Quality Verdict ---
-    if not np.isnan(power_mean) and power_mean < 10:
+    # --- Updated Operational & Quality Verdict ---
+    # If >10% of samples in the window have POWER < 10
+    if not np.isnan(power_idle_ratio) and power_idle_ratio > 0.10:
         verdict = "Mill isn't Running"
-        is_good = False
-    elif not np.isnan(power_median) and power_median < 10:
-        verdict = "Mill ran partially and doesn't have enough data to Process"
         is_good = False
     elif not np.isnan(r2_val) and (r2_val >= r2_threshold) and not failed:
         verdict = "Good Weld"
@@ -577,13 +608,326 @@ def fetch_url_text(url: str, timeout: float = 15.0) -> tuple[str, str]:
     except Exception as e:
         return "", f"Fetch failed: {e}"
 
+def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, 
+                       power_idle_ratio: float = 0.0,
+                       title_suffix: str = "") -> None:
+    """Peak-envelope plot, shape metrics, whole-spectrum sub-band table and the good/bad banner.
+    Used by both the live window and the manual window so they always apply the same rule."""
+    st.subheader(f"Peak Envelope & Shape Classification{title_suffix}")
+    st.caption(f"Shape band {shape_band_low:g}–{shape_band_high:g} Hz"
+               + (f"; every {sub_band_hz:g} Hz sub-band of the whole spectrum is also checked — any sub-band "
+                  f"with R² below {shape_r2_threshold:g} makes the verdict BAD." if scan_sub_bands_on
+                  else "; sub-band scan is off, so only this band decides."))
+    try:
+        info = assess_shape(raw_freqs, raw_mags, shape_band_low, shape_band_high, peak_bin_hz,
+                            shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz,
+                            power_idle_ratio=power_idle_ratio)
+        shape, failed, scan = info["shape"], info["failed"], info["scan"]
+        verdict = info["verdict"]
+
+        if len(info["peak_f"]) < 5:
+            st.info("Not enough bins in the shape band for analysis — widen the shape band or shrink the bin width.")
+        else:
+            st.plotly_chart(
+                plot_peak_envelope_on_fft(info["band_f"], info["band_m"], info["peak_f"], info["peak_m"], channel,
+                                           shape_band_low, shape_band_high, peak_bin_hz),
+                width="stretch",
+            )
+        scols = st.columns(3)
+        scols[0].metric("R² (shape band)", f"{shape['r2_quadratic']:.3f}" if not np.isnan(shape["r2_quadratic"]) else "N/A")
+        scols[1].metric("Concavity", shape["concavity"] or "N/A")
+        scols[2].metric("Shape", "Inverted parabola" if info["band_good"] else shape["label"])
+
+        if scan_sub_bands_on:
+            checked = [r for r in scan if r["status"] != "Not enough bins"]
+            if not checked:
+                st.warning("Sub-band scan is on but no sub-band has 5+ envelope bins — widen the sub-band "
+                           "width or shrink the peak-envelope bin width. The scan is NOT contributing to the verdict.")
+            else:
+                st.markdown(f"**Whole-spectrum sub-band R²** — {len(checked)} checked, {len(failed)} below threshold")
+                fig = go.Figure(go.Bar(
+                    x=[r["band"] for r in scan], y=[None if np.isnan(r["r2"]) else r["r2"] for r in scan],
+                    marker_color=["#d62728" if r["status"] == "FAIL" else "#2ca02c" for r in scan]))
+                fig.add_hline(y=shape_r2_threshold, line_dash="dash", annotation_text="threshold")
+                fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="R²", xaxis_title="Sub-band")
+                st.plotly_chart(fig, width="stretch")
+                with st.expander("Sub-band table"):
+                    st.dataframe(pd.DataFrame([{"Sub-band": r["band"], "R²": None if np.isnan(r["r2"]) else round(r["r2"], 3),
+                                                "Status": r["status"]} for r in scan]), width="stretch", hide_index=True)
+
+        # Status alerts:
+        if verdict == "Mill isn't Running":
+            st.error(f"**Mill isn't Running** ({power_idle_ratio * 100:.1f}% of samples have POWER < 10)")
+        elif verdict == "Good Weld":
+            st.success(f"**Good Weld** (R² = {shape['r2_quadratic']:.3f} >= {shape_r2_threshold:g})")
+        else:
+            st.error(f"**Bad Weld** (R² = {shape['r2_quadratic']:.3f} < {shape_r2_threshold:g}" +
+                    (f", {len(failed)} sub-bands failed" if failed else "") + ")")
+
+        st.caption(
+            "⚠️ Inverted-parabola-equals-good-weld is a heuristic rule you specified, not something "
+            "validated against known weld outcomes here. Check it against a batch of welds with "
+            "**confirmed** good/bad results before using this as an actual accept/reject gate."
+        )
+    except Exception as e:
+        st.error(f"Shape classification failed: {e}")
+
+def finalize_window(window_df: pd.DataFrame, source_file: str) -> None:
+    """Run once for every window the live stream completes — in Folder mode that is one whole
+    file, in Single file mode one window_seconds slice: make it the on-screen window, add it to
+    the history log, and (if enabled) write the PNGs and the metrics .txt, all named after the
+    source file. Manual Data Entry is untouched by design."""
+    t_start = time.perf_counter()  # <--- START TIMER
+
+    st.session_state.current_window = window_df
+
+    w_start, w_end = window_df["Time"].min(), window_df["Time"].max()
+    raw_f, raw_m = compute_fft_for_channel(window_df, channel, sampling_rate)
+    fft_f, fft_m = mask_band(raw_f, raw_m, fft_low, fft_high)
+
+    # Compute % of POWER samples < 10
+    if "POWER" in window_df.columns and not window_df["POWER"].dropna().empty:
+        p_clean = window_df["POWER"].dropna()
+        idle_ratio = float((p_clean < 10).mean())
+    else:
+        idle_ratio = 0.0
+  
+    info = assess_shape(raw_f, raw_m, shape_band_low, shape_band_high, peak_bin_hz,
+                        shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz,
+                        power_idle_ratio=idle_ratio)
+    shape = info["shape"]
+    ts_metrics = compute_metrics(window_df[channel])
+
+    # metrics .txt first: it needs no browser, so it is saved even if PNG export fails
+    #fft_diag = compute_fft_diagnostics(fft_f, fft_m, peak_prominence_pct / 100)
+    fft_diag = compute_fft_diagnostics(fft_f, fft_m)
+
+    # Calculate execution time in milliseconds
+    elapsed_ms = (time.perf_counter() - t_start) * 1000
+    st.session_state["last_analysis_time_ms"] = elapsed_ms
+
+    log_entry = {
+        "Analyzed at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "Source file": os.path.basename(source_file) if source_file else "(unknown)",
+        "Window (s)": f"{fmt_seconds(w_start)}–{fmt_seconds(w_end)}",
+        "Rows": len(window_df),
+        "Channel": channel,
+        "Verdict": info["verdict"],
+        "R2": round(shape["r2_quadratic"], 3) if not np.isnan(shape["r2_quadratic"]) else None,
+        "Mean": round(ts_metrics["Mean"], 3) if not np.isnan(ts_metrics["Mean"]) else None,
+        "Median": round(ts_metrics["Median"], 3) if not np.isnan(ts_metrics["Median"]) else None,
+        "Skewness": round(ts_metrics["Skewness"], 3) if not np.isnan(ts_metrics["Skewness"]) else None,
+        "Peak-to-Noise Ratio (dB)": round(fft_diag["Peak-to-Noise Ratio (dB)"],3) if not np.isnan(fft_diag["Peak-to-Noise Ratio (dB)"]) else None,
+        "Noise Floor for FFT": round(np.median(fft_m),3),
+        "Failed sub-bands": (", ".join(r["band"] for r in info["failed"]) or "none") if scan_sub_bands_on else "scan off",
+    }
+    st.session_state.processed_log.insert(0, log_entry)
+
+    # KEEP ONLY THE MOST RECENT 100 RECORDS IN MEMORY
+    if len(st.session_state.processed_log) > 100:
+        st.session_state.processed_log = st.session_state.processed_log[:100]
+
+    if not (export_enabled and export_folder.strip()):
+        return
+
+    try:
+        # Extract File_date from filename: 'pda{num}_{File_date}_{HH}.{mm}.{ss}'
+        fname = os.path.basename(source_file) if source_file else ""
+        parts = fname.split("_")
+        file_date = parts[1] if (len(parts) >= 2) & ("pda" in fname) else datetime.now().strftime("%Y-%m-%d")
+
+        # Destination: {export_folder}/{File_date}/
+        date_folder = os.path.join(export_folder, file_date)
+        os.makedirs(date_folder, exist_ok=True)
+
+        # Save processed_windows_history.csv inside {export_folder}/{File_date}
+        master_csv_path = os.path.join(date_folder, "processed_windows_history.csv")
+        file_exists = os.path.isfile(master_csv_path)
+        pd.DataFrame([log_entry]).to_csv(master_csv_path, mode="a", header=not file_exists, index=False)
+
+    except Exception as e:
+        print(f"Warning: Could not export the data: {e}")
+  
+    export_results = []
+    # Item 2 & 5: Auto-route export folder to {File_date}\{Verdict}\
+    target_export_folder = get_dynamic_export_folder(date_folder, info["verdict"])
+    export_results.append(("Metrics .txt", *export_metrics_txt(
+        target_export_folder, source_file, channel, w_start, w_end, len(window_df), ts_metrics, fft_diag, info,
+        {"sampling_rate": sampling_rate, "fft_low": fft_low, "fft_high": fft_high,
+         "shape_band_low": shape_band_low, "shape_band_high": shape_band_high,
+         "r2_threshold": shape_r2_threshold, "scan_on": scan_sub_bands_on, "sub_band_hz": sub_band_hz})))
+
+    export_results.append(("Time series", *export_plot_png(
+        plot_timeseries(window_df, channel), target_export_folder, source_file, channel, w_start, w_end, "timeseries")))
+    export_results.append(("FFT", *export_plot_png(
+        plot_fft(fft_f, fft_m, channel, fft_low, fft_high),
+        target_export_folder, source_file, channel, w_start, w_end, "fft")))
+    export_results.append(("Distribution", *export_plot_png(
+        plot_distribution(window_df, channel), target_export_folder, source_file, channel, w_start, w_end, "distribution")))
+    if len(info["peak_f"]) >= 5:
+        shape_fig = plot_peak_envelope_on_fft(
+            info["band_f"], info["band_m"], info["peak_f"], info["peak_m"], channel,
+            shape_band_low, shape_band_high, peak_bin_hz)
+        export_results.append(("Peak-envelope/shape", *export_plot_png(
+            shape_fig, target_export_folder, source_file, channel, w_start, w_end, "shape")))
+    else:
+        export_results.append(("Peak-envelope/shape", False,
+                               "Skipped — not enough bins in the shape band for this window"))
+
+    st.session_state.last_export_results = export_results
+    st.session_state.last_export_time = datetime.now()
+
+    # Clean up Plotly & Kaleido memory artifacts from heap
+    gc.collect()
+
+
 
 # ---------------------------------------------------------------------------
-# App
+# Page Config & Background Styling (Single Source of Truth)
 # ---------------------------------------------------------------------------
-st.set_page_config(page_title="Sensor Stream Monitor", layout="wide")
+st.set_page_config(
+    page_title="NDTS Lab — Tata Steel R&D", 
+    layout="wide", 
+    initial_sidebar_state="collapsed"
+)
+
+# ---------------------------------------------------------------------------
+# OPACITY CONTROL: Change this number anytime
+# 0.25 = 25% opacity, 0.50 = 50% opacity, 0.90 = 90% opacity
+# ---------------------------------------------------------------------------
+IMAGE_OPACITY = 0.15  
+
+def load_bg_base64() -> tuple[str, str]:
+    """Finds background image relative to app directory and converts to base64."""
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        "natural-capital-img8.png",
+        "TDA_Generated_image.png",
+        "rd_building.png"
+    ]
+    
+    for filename in candidates:
+        for path in [os.path.join(app_dir, filename), filename]:
+            if os.path.isfile(path):
+                try:
+                    with open(path, "rb") as f:
+                        data = base64.b64encode(f.read()).decode("utf-8")
+                        ext = os.path.splitext(path)[1].lstrip(".").lower()
+                        mime = "jpeg" if ext in ["jpg", "jpeg"] else "png"
+                        return f"data:image/{mime};base64,{data}", filename
+                except Exception:
+                    pass
+    return "", ""
+
+bg_data_uri, found_filename = load_bg_base64()
+
+if bg_data_uri:
+    bg_css_rules = f"""
+        /* Fixed background pseudo-element with direct opacity */
+        .stApp::before {{
+            content: "";
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            background-image: url('{bg_data_uri}');
+            background-size: cover;
+            background-position: center center;
+            background-repeat: no-repeat;
+            opacity: {IMAGE_OPACITY} !important;
+            z-index: 0;
+            pointer-events: none;
+        }}
+
+        /* Force all intermediate layout containers to be transparent */
+        [data-testid="stAppViewContainer"],
+        [data-testid="stHeader"],
+        [data-testid="stToolbar"],
+        .main,
+        section.main,
+        .block-container {{
+            background: transparent !important;
+            background-color: transparent !important;
+        }}
+    """
+else:
+    # Visible notice if the image file is missing from the directory
+    st.sidebar.warning("⚠️ Background image ('natural-capital-img8.png') not found in app folder.")
+    bg_css_rules = """
+        [data-testid="stAppViewContainer"], .stApp {
+            background: linear-gradient(180deg, #f8fafc 0%, #e2e8f0 100%) !important;
+        }
+    """
+
+st.markdown(
+    f"""
+    <style>
+        {bg_css_rules}
+
+        /* Content block layout */
+        .main .block-container {{
+            padding-top: 1.5rem !important;
+            padding-bottom: 2rem !important;
+            max-width: 96% !important;
+            position: relative;
+            z-index: 1;
+        }}
+
+        /* Metric cards with Tata Steel Blue accent */
+        div[data-testid="stMetric"] {{
+            background-color: rgba(255, 255, 255, 0.92) !important;
+            border: 1px solid #cbd5e1 !important;
+            border-left: 5px solid #004b87 !important;
+            padding: 12px 18px !important;
+            border-radius: 8px !important;
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05) !important;
+        }}
+        div[data-testid="stMetric"] label {{
+            color: #475569 !important;
+            font-weight: 600 !important;
+            font-size: 0.85rem !important;
+        }}
+        div[data-testid="stMetric"] div[data-testid="stMetricValue"] {{
+            color: #0f172a !important;
+            font-weight: 700 !important;
+        }}
+
+        /* Clean semi-opaque white cards for Plotly charts and tables */
+        div[data-testid="stPlotlyChart"], div[data-testid="stDataFrame"] {{
+            background-color: rgba(255, 255, 255, 0.92) !important;
+            border: 1px solid #cbd5e1 !important;
+            border-radius: 8px !important;
+            padding: 8px !important;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04) !important;
+        }}
+
+        div[data-testid="stExpander"] {{
+            background-color: rgba(255, 255, 255, 0.92) !important;
+            border: 1px solid #cbd5e1 !important;
+            border-radius: 8px !important;
+        }}
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
 
 st.sidebar.header("Configuration")
+
+# Cleanly purge DOM cache whenever the user switches views
+def on_view_change():
+    st.session_state["_view_switched"] = True
+
+view_mode = st.sidebar.radio(
+    "Interface View",
+    ["Operator Dashboard", "Diagnostic Sensor Stream", "Configuration & Manual Entry"],
+    index=0,
+    key="selected_view_mode",
+    on_change=on_view_change,
+)
+st.sidebar.divider()
 live_source_mode = st.sidebar.radio(
     "Live data source",
     ["Single file", "Folder (watch for newest .txt)"],
@@ -602,7 +946,9 @@ else:
     file_path = None
     folder_path = st.sidebar.text_input(
         "Folder to watch",
-        placeholder=r"C:\Users\<you>\Desktop\WeldLogs",
+        value=r"\\192.168.10.10\d\IBA DAT FILES\Extract files",
+        help="Folder containing your sensor-data text files.",
+        placeholder=r"C:\Users\<you>\Desktop\WeldLogs"
     )
     folder_file_choice = st.sidebar.radio(
         "File to analyze",
@@ -647,7 +993,7 @@ sub_band_hz = st.sidebar.number_input(
     "Sub-band width (Hz)", value=20.0, min_value=1.0, step=5.0, disabled=not scan_sub_bands_on,
     help="Each sub-band needs at least 5 peak-envelope bins, so width must be >= 5 x the bin width.",
 )
-peak_prominence_pct = st.sidebar.slider("Harmonic peak prominence (% of peak)", 1, 50, 10)
+#peak_prominence_pct = st.sidebar.slider("Harmonic peak prominence (% of peak)", 1, 50, 10)
 poll_seconds = st.sidebar.number_input("Poll interval (s)", value=3, min_value=1)
 auto_refresh = st.sidebar.checkbox("Auto-poll for new data", value=True)
 channel = st.sidebar.selectbox("Channel to analyze", ANALYZABLE_CHANNELS, index=1)  # default POWER
@@ -655,10 +1001,12 @@ channel = st.sidebar.selectbox("Channel to analyze", ANALYZABLE_CHANNELS, index=
 st.sidebar.divider()
 st.sidebar.subheader("Plot Export")
 export_enabled = st.sidebar.checkbox(
-    "Auto-export plots when a new live window completes", value=False
+    "Auto-export plots when a new live window completes", value=True
 )
 export_folder = st.sidebar.text_input(
     "Export folder path",
+    value=r"C:\User\ADMIN\Desktop\Data\export",
+    help="Target base directory. Auto-routes into {File_date}\\{Verdict}\\",
     placeholder=r"C:\Exports\SensorPlots or /home/user/exports",
     disabled=not export_enabled,
 )
@@ -699,164 +1047,9 @@ for key, default in [
     if key not in st.session_state:
         st.session_state[key] = default
 
-def render_shape_panel(raw_freqs: np.ndarray, raw_mags: np.ndarray, 
-                       power_mean: float = np.nan, power_median: float = np.nan,
-                       title_suffix: str = "") -> None:
-    """Peak-envelope plot, shape metrics, whole-spectrum sub-band table and the good/bad banner.
-    Used by both the live window and the manual window so they always apply the same rule."""
-    st.subheader(f"Peak Envelope & Shape Classification{title_suffix}")
-    st.caption(f"Shape band {shape_band_low:g}–{shape_band_high:g} Hz"
-               + (f"; every {sub_band_hz:g} Hz sub-band of the whole spectrum is also checked — any sub-band "
-                  f"with R² below {shape_r2_threshold:g} makes the verdict BAD." if scan_sub_bands_on
-                  else "; sub-band scan is off, so only this band decides."))
-    try:
-        info = assess_shape(raw_freqs, raw_mags, shape_band_low, shape_band_high, peak_bin_hz,
-                            shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz,
-                            power_mean=power_mean, power_median=power_median)
-        shape, failed, scan = info["shape"], info["failed"], info["scan"]
-        verdict = info["verdict"]
 
-        if len(info["peak_f"]) < 5:
-            st.info("Not enough bins in the shape band for analysis — widen the shape band or shrink the bin width.")
-        else:
-            st.plotly_chart(
-                plot_peak_envelope_on_fft(info["band_f"], info["band_m"], info["peak_f"], info["peak_m"], channel,
-                                           shape_band_low, shape_band_high, peak_bin_hz),
-                width="stretch",
-            )
-        scols = st.columns(3)
-        scols[0].metric("R² (shape band)", f"{shape['r2_quadratic']:.3f}" if not np.isnan(shape["r2_quadratic"]) else "N/A")
-        scols[1].metric("Concavity", shape["concavity"] or "N/A")
-        scols[2].metric("Shape", "Inverted parabola" if info["band_good"] else shape["label"])
-
-        if scan_sub_bands_on:
-            checked = [r for r in scan if r["status"] != "Not enough bins"]
-            if not checked:
-                st.warning("Sub-band scan is on but no sub-band has 5+ envelope bins — widen the sub-band "
-                           "width or shrink the peak-envelope bin width. The scan is NOT contributing to the verdict.")
-            else:
-                st.markdown(f"**Whole-spectrum sub-band R²** — {len(checked)} checked, {len(failed)} below threshold")
-                fig = go.Figure(go.Bar(
-                    x=[r["band"] for r in scan], y=[None if np.isnan(r["r2"]) else r["r2"] for r in scan],
-                    marker_color=["#d62728" if r["status"] == "FAIL" else "#2ca02c" for r in scan]))
-                fig.add_hline(y=shape_r2_threshold, line_dash="dash", annotation_text="threshold")
-                fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="R²", xaxis_title="Sub-band")
-                st.plotly_chart(fig, width="stretch")
-                with st.expander("Sub-band table"):
-                    st.dataframe(pd.DataFrame([{"Sub-band": r["band"], "R²": None if np.isnan(r["r2"]) else round(r["r2"], 3),
-                                                "Status": r["status"]} for r in scan]), width="stretch", hide_index=True)
-
-        # --- Updated Alert Banners ---
-        if verdict == "Mill isn't Running":
-            st.error(f"**Mill isn't Running** (POWER Mean = {power_mean:.2f} < 10)")
-        elif verdict == "Mill ran partially and doesn't have enough data to Process":
-            st.warning(f"**Mill ran partially and doesn't have enough data to Process** (POWER Median = {power_median:.2f} < 10)")
-        elif verdict == "Good Weld":
-            st.success(f"**Good Weld** (R² = {shape['r2_quadratic']:.3f} >= {shape_r2_threshold:g})")
-        else:
-            st.error(f"**Bad Weld** (R² = {shape['r2_quadratic']:.3f} < {shape_r2_threshold:g}" +
-                     (f", {len(failed)} sub-bands failed" if failed else "") + ")")
-
-        st.caption(
-            "⚠️ Inverted-parabola-equals-good-weld is a heuristic rule you specified, not something "
-            "validated against known weld outcomes here. Check it against a batch of welds with "
-            "**confirmed** good/bad results before using this as an actual accept/reject gate."
-        )
-    except Exception as e:
-        st.error(f"Shape classification failed: {e}")
 
 MIN_ROWS_TO_ANALYZE = 10   # a file with fewer data rows than this can't give a meaningful FFT
-
-
-def finalize_window(window_df: pd.DataFrame, source_file: str) -> None:
-    """Run once for every window the live stream completes — in Folder mode that is one whole
-    file, in Single file mode one window_seconds slice: make it the on-screen window, add it to
-    the history log, and (if enabled) write the PNGs and the metrics .txt, all named after the
-    source file. Manual Data Entry is untouched by design."""
-    st.session_state.current_window = window_df
-
-    w_start, w_end = window_df["Time"].min(), window_df["Time"].max()
-    raw_f, raw_m = compute_fft_for_channel(window_df, channel, sampling_rate)
-    fft_f, fft_m = mask_band(raw_f, raw_m, fft_low, fft_high)
-
-    # Compute POWER stats for mill operation checks
-    p_data = window_df["POWER"].dropna() if "POWER" in window_df.columns else pd.Series(dtype=float)
-    p_mean = float(p_data.mean()) if not p_data.empty else np.nan
-    p_median = float(p_data.median()) if not p_data.empty else np.nan
-  
-    info = assess_shape(raw_f, raw_m, shape_band_low, shape_band_high, peak_bin_hz,
-                        shape_r2_threshold, require_inverted, scan_sub_bands_on, sub_band_hz,
-                        power_mean=p_mean, power_median=p_median)
-    shape = info["shape"]
-    ts_metrics = compute_metrics(window_df[channel])
-
-    log_entry = {
-        "Analyzed at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "Source file": os.path.basename(source_file) if source_file else "(unknown)",
-        "Window (s)": f"{fmt_seconds(w_start)}–{fmt_seconds(w_end)}",
-        "Rows": len(window_df),
-        "Channel": channel,
-        "Verdict": info["verdict"],
-        "R2": round(shape["r2_quadratic"], 3) if not np.isnan(shape["r2_quadratic"]) else None,
-        "Failed sub-bands": (", ".join(r["band"] for r in info["failed"]) or "none") if scan_sub_bands_on else "scan off",
-        "Mean": round(ts_metrics["Mean"], 3) if not np.isnan(ts_metrics["Mean"]) else None,
-    }
-    st.session_state.processed_log.insert(0, log_entry)
-
-    # KEEP ONLY THE MOST RECENT 100 RECORDS IN MEMORY
-    if len(st.session_state.processed_log) > 100:
-        st.session_state.processed_log = st.session_state.processed_log[:100]
-
-    if not (export_enabled and export_folder.strip()):
-        return
-
-    try:
-        os.makedirs(export_folder, exist_ok=True)
-        master_csv_path = os.path.join(export_folder, "processed_windows_history.csv")
-        file_exists = os.path.isfile(master_csv_path)
-        
-        # Append the single new record without loading or re-writing the whole CSV
-        pd.DataFrame([log_entry]).to_csv(
-            master_csv_path,
-            mode="a",
-            header=not file_exists,
-            index=False,
-            encoding="utf-8"
-        )
-    except Exception as e:
-        print(f"Warning: Could not update history CSV: {e}")
-  
-    export_results = []
-    # metrics .txt first: it needs no browser, so it is saved even if PNG export fails
-    fft_diag = compute_fft_diagnostics(fft_f, fft_m, peak_prominence_pct / 100)
-    export_results.append(("Metrics .txt", *export_metrics_txt(
-        export_folder, source_file, channel, w_start, w_end, len(window_df), ts_metrics, fft_diag, info,
-        {"sampling_rate": sampling_rate, "fft_low": fft_low, "fft_high": fft_high,
-         "shape_band_low": shape_band_low, "shape_band_high": shape_band_high,
-         "r2_threshold": shape_r2_threshold, "scan_on": scan_sub_bands_on, "sub_band_hz": sub_band_hz})))
-
-    export_results.append(("Time series", *export_plot_png(
-        plot_timeseries(window_df, channel), export_folder, source_file, channel, w_start, w_end, "timeseries")))
-    export_results.append(("FFT", *export_plot_png(
-        plot_fft(fft_f, fft_m, channel, fft_low, fft_high),
-        export_folder, source_file, channel, w_start, w_end, "fft")))
-    export_results.append(("Distribution", *export_plot_png(
-        plot_distribution(window_df, channel), export_folder, source_file, channel, w_start, w_end, "distribution")))
-    if len(info["peak_f"]) >= 5:
-        shape_fig = plot_peak_envelope_on_fft(
-            info["band_f"], info["band_m"], info["peak_f"], info["peak_m"], channel,
-            shape_band_low, shape_band_high, peak_bin_hz)
-        export_results.append(("Peak-envelope/shape", *export_plot_png(
-            shape_fig, export_folder, source_file, channel, w_start, w_end, "shape")))
-    else:
-        export_results.append(("Peak-envelope/shape", False,
-                               "Skipped — not enough bins in the shape band for this window"))
-
-    st.session_state.last_export_results = export_results
-    st.session_state.last_export_time = datetime.now()
-
-    # Clean up Plotly & Kaleido memory artifacts from heap
-    gc.collect()
 
 
 live_fetch_error = ""   # shown as a red error
@@ -929,249 +1122,385 @@ window_end = st.session_state.window_start + window_seconds
 # ---------------------------------------------------------------------------
 # Render
 # ---------------------------------------------------------------------------
-st.title("Sensor Stream Monitor")
-window_caption = ("whole file (any length)" if live_source_mode == "Folder (watch for newest .txt)"
-                  else f"{window_seconds}s")
-st.caption(f"Channel: **{channel}** · Window: **{window_caption}** · Nominal sampling: **{sampling_rate} Hz**")
-
-if st.session_state.processed_log:
-    st.subheader("Processed Windows (history)")
-    st.caption("Every completed window, newest first — across every file this session has worked through.")
-    hist_df = pd.DataFrame(st.session_state.processed_log)
-    st.dataframe(hist_df, width="stretch", hide_index=True)
-    st.download_button(
-        "Download history as CSV",
-        data=hist_df.to_csv(index=False).encode(),
-        file_name="processed_windows_history.csv",
-        mime="text/csv",
-    )
-    st.divider()
-
-if st.session_state.last_export_results is not None:
-    n_ok = sum(1 for _, ok, _ in st.session_state.last_export_results if ok)
-    n_total = len(st.session_state.last_export_results)
-    label = f"Last auto-export — {st.session_state.last_export_time.strftime('%Y-%m-%d %H:%M:%S')} ({n_ok}/{n_total} succeeded)"
-    with st.expander(label, expanded=(n_ok < n_total)):
-        for name, ok, msg in st.session_state.last_export_results:
-            st.caption(f"{'✅' if ok else '❌'} {name} → {msg}")
-
-w = st.session_state.current_window
-if w is not None and not w.empty:
-    st.subheader(f"Window {w['Time'].min():.1f}s – {w['Time'].max():.1f}s  ({len(w):,} rows)")
-
-    st.plotly_chart(plot_timeseries(w, channel), width="stretch")
-
-    raw_freqs, raw_mags = compute_fft_for_channel(w, channel, sampling_rate)
-    fft_freqs, fft_mags = mask_band(raw_freqs, raw_mags, fft_low, fft_high)
-    c1, c2 = st.columns(2)
-    with c1:
-        st.plotly_chart(plot_fft(fft_freqs, fft_mags, channel, fft_low, fft_high), width="stretch")
-    with c2:
-        # Isolated: a crash here (bad dtype, all-NaN channel, etc.) must not take the
-        # shape-classification and metrics panels below it down with it.
-        try:
-            st.plotly_chart(plot_distribution(w, channel), width="stretch")
-        except Exception as e:
-            st.error(f"Distribution plot failed: {e}")
-
-    st.subheader("FFT Diagnostics")
-    try:
-        fft_diag = compute_fft_diagnostics(fft_freqs, fft_mags, peak_prominence_pct / 100)
-        fcols = st.columns(4)
-        for i, (k, v) in enumerate(fft_diag.items()):
-            display = "N/A" if (v is None or np.isnan(v)) else f"{v:,.4f}"
-            fcols[i % 4].metric(k, display)
-    except Exception as e:
-        st.error(f"FFT diagnostics failed: {e}")
-
-    p_data = w["POWER"].dropna() if "POWER" in w.columns else pd.Series(dtype=float)
-    render_shape_panel(
-        raw_freqs, raw_mags,
-        power_mean=float(p_data.mean()) if not p_data.empty else np.nan,
-        power_median=float(p_data.median()) if not p_data.empty else np.nan,
-    )
-
-
-    st.subheader("Time-Series Metrics")
-    try:
-        metrics = compute_metrics(w[channel])
-        cols = st.columns(4)
-        for i, (k, v) in enumerate(metrics.items()):
-            display = f"{v:,.4f}" if isinstance(v, (float, np.floating)) else f"{v}"
-            cols[i % 4].metric(k, display)
-    except Exception as e:
-        st.error(f"Metrics failed: {e}")
-
-    st.download_button(
-        "Download this window as CSV",
-        data=w.to_csv(index=False).encode(),
-        file_name=f"window_{w['Time'].min():.0f}_{w['Time'].max():.0f}s.csv",
-        mime="text/csv",
-    )
-elif live_source_mode == "Folder (watch for newest .txt)":
-    if not live_fetch_error and not live_status:
-        st.info("Watching the folder — the newest .txt will be analysed as soon as it has stopped changing.")
-else:
-    buffered = len(st.session_state.buffer)
-    latest_t = st.session_state.buffer["Time"].max() if buffered else 0.0
-    st.info(
-        f"Waiting for the first complete {window_seconds}s window — "
-        f"{buffered:,} rows buffered so far, latest Time = {latest_t:.1f}s "
-        f"({window_end - latest_t:.1f}s of data still needed)."
-    )
-
-if live_status:
-    st.info(live_status)
-if live_fetch_error:
-    st.error(f"{live_fetch_error} (will check again in {poll_seconds}s)")
-
-if live_source_mode == "Single file":
-    st.caption(f"File offset read so far: {st.session_state.byte_offset:,} bytes · polling every {poll_seconds}s")
-else:
-    tracked = st.session_state.tracked_file
-    tracked_display = os.path.basename(tracked) if tracked else "none yet"
-    target_label = "latest file" if nth_newest == 1 else "2nd latest file"
-    st.caption(f"Watching: **{folder_path or '(no folder set)'}** · {target_label}: "
-               f"**{tracked_display}** · checking every {poll_seconds}s")
-
-
-st.divider()
 
 # ---------------------------------------------------------------------------
-# Manual data entry
+# Header & Branding — NDTS Lab, R&D, Tata Steel
 # ---------------------------------------------------------------------------
-st.subheader("Manual Data Entry")
-st.caption(
-    "Upload, paste, or fetch-from-link data outside the live stream — same columns, "
-    "tab-separated. It's processed through the identical pipeline (windowing, FFT, "
-    "distribution, metrics, peak-envelope shape classification), but browsed by window "
-    "instead of advancing automatically, since the whole batch is available at once. "
-    "If you're actively typing in a text box below, turn off 'Auto-poll for new data' "
-    "in the sidebar first — a background refresh mid-edit will reset the box."
-)
+col_logo, col_heading = st.columns([1, 10])
 
-mc1, mc2, mc3 = st.columns(3)
-
-with mc1:
-    uploaded = st.file_uploader("Upload a file (.txt/.csv, same format as the log file)", type=["txt", "csv"])
-    has_header = st.checkbox("File starts with the 2 header rows (same as the log format)", value=True)
-    if uploaded is not None:
-        sig = (uploaded.name, uploaded.size)
-        if sig != st.session_state.last_upload_sig:
-            text = uploaded.getvalue().decode(errors="replace")
-            parsed = parse_tabular_text(text, has_header)
-            if not parsed.empty:
-                st.session_state.manual_df = _coerce_numeric(pd.concat(
-                    [st.session_state.manual_df, parsed], ignore_index=True
-                ))
-                st.session_state.last_upload_sig = sig
-                st.success(f"Added {len(parsed):,} rows from {uploaded.name}.")
-
-with mc2:
-    pasted = st.text_area(
-        "...or paste rows directly (tab-separated, no header — just data rows)",
-        height=120,
-        placeholder="0.000\t1500.2\t60.1\t50.0\t230.5\t10.1\t10.0\t0\t0",
+with col_logo:
+    st.markdown(
+        """
+        <div style="background: #004b87; color: white; border-radius: 8px; 
+                    width: 70px; height: 70px; display: flex; flex-direction: column;
+                    align-items: center; justify-content: center; font-family: 'Segoe UI', sans-serif;
+                    box-shadow: 0 2px 4px rgba(0,0,0,0.15);">
+            <span style="font-size: 13px; font-weight: 800; letter-spacing: 0.5px; line-height: 1.1;">TATA</span>
+            <span style="font-size: 11px; font-weight: 700; letter-spacing: 0.5px; line-height: 1.1;">STEEL</span>
+            <span style="font-size: 9px; opacity: 0.85; margin-top: 2px;">R&D</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
-    if st.button("Add pasted rows"):
-        if pasted.strip():
-            parsed = parse_tabular_text(pasted, has_header_rows=False)
-            if not parsed.empty:
-                st.session_state.manual_df = _coerce_numeric(pd.concat(
-                    [st.session_state.manual_df, parsed], ignore_index=True
-                ))
-                st.success(f"Added {len(parsed):,} rows from pasted text.")
+
+with col_heading:
+    st.markdown(
+        """
+        <div style="padding-top: 2px;">
+            <h1 style="margin: 0; font-size: 28px; font-weight: 800; color: #002b49; font-family: 'Segoe UI', sans-serif;">
+                NDTS Lab, R&D, Tata Steel
+            </h1>
+            <div style="font-size: 15px; color: #475569; font-weight: 600; margin-top: 2px;">
+                Tubes Weld Quality Monitor <span style="font-weight: 400; color: #64748b;">| High-Frequency Telemetry & FFT Diagnostics</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+st.markdown("<hr style='margin-top: 12px; margin-bottom: 22px; border: 0; border-top: 1px solid #cbd5e1;'>", unsafe_allow_html=True)
+
+
+# Dedicated placeholder slots to prevent element bleed between view modes
+operator_slot = st.empty()
+diagnostic_slot = st.empty()
+manual_slot = st.empty()
+
+# ===========================================================================
+# 1. OPERATOR DASHBOARD
+# ===========================================================================
+if view_mode == "Operator Dashboard":
+    diagnostic_slot.empty()
+    manual_slot.empty()
+    with operator_slot.container():
+        st.subheader("Latest File Analysis")
+
+        if not st.session_state.processed_log:
+            st.info("No files analyzed yet. Waiting for incoming data stream...")
+            if live_status:
+                st.caption(f"Status: {live_status}")
         else:
-            st.warning("Nothing to add — the box is empty.")
+            latest = st.session_state.processed_log[0]
+            verdict = latest.get("Verdict", "Unknown")
+            analyzed_at = latest.get("Analyzed at", "N/A")
+            
+            # Display computed wall-clock time window (e.g. 17.47.47 to 17.48.47)
+            time_window_display = latest.get("Time window", latest.get("Source file", "N/A"))
 
-with mc3:
-    link_url = st.text_input(
-        "...or fetch from a link (HTTP/HTTPS, returns the same tab-separated data)",
-        placeholder="https://example.com/latest-data",
-    )
-    link_has_header = st.checkbox("Link response starts with the 2 header rows", value=False)
-    if st.button("Fetch from link"):
-        text, err = fetch_url_text(link_url)
-        if err:
-            st.error(f"Fetch failed: {err}")
+            col1, col2 = st.columns([1.2, 1])
+            with col1:
+                st.markdown(f"**Analyzed at:** `{analyzed_at}`")
+                st.markdown(f"**Time Window:** `{time_window_display}`")
+                if live_status:
+                    st.caption(f"Status: {live_status}")
+
+            with col2:
+                st.markdown("**Verdict:**")
+                # Extra-large indicators (38px text, 48px circle)
+                if verdict == "Good Weld":
+                    st.markdown(
+                        "<div style='display: flex; align-items: center; gap: 14px; font-size: 38px; font-weight: bold; color: #2ca02c;'>"
+                        "<span style='height: 48px; width: 48px; min-width: 48px; background-color: #2ca02c; border-radius: 50%; display: inline-block;'></span>"
+                        "Good Weld</div>",
+                        unsafe_allow_html=True
+                    )
+                elif verdict == "Bad Weld":
+                    st.markdown(
+                        "<div style='display: flex; align-items: center; gap: 14px; font-size: 38px; font-weight: bold; color: #d62728;'>"
+                        "<span style='height: 48px; width: 48px; min-width: 48px; background-color: #d62728; border-radius: 50%; display: inline-block;'></span>"
+                        "Bad Weld</div>",
+                        unsafe_allow_html=True
+                    )
+                else:
+                    st.markdown(
+                        f"<div style='font-size: 34px; font-weight: 600; color: #7f7f7f; padding-top: 6px;'>{verdict}</div>",
+                        unsafe_allow_html=True
+                    )
+
+        if live_fetch_error:
+            st.error(f"{live_fetch_error} (will check again in {poll_seconds}s)")
+
+
+# ===========================================================================
+# 2. DIAGNOSTIC SENSOR STREAM
+# ===========================================================================
+elif view_mode == "Diagnostic Sensor Stream":
+    operator_slot.empty()
+    manual_slot.empty()
+    with diagnostic_slot.container():
+        window_caption = ("whole file (any length)" if live_source_mode == "Folder (watch for newest .txt)"
+                        else f"{window_seconds}s")
+        st.caption(f"Channel: **{channel}** · Window: **{window_caption}** · Nominal sampling: **{sampling_rate} Hz**")
+
+        if st.session_state.processed_log:
+            st.subheader("Processed Windows (history)")
+            st.caption("Every completed window, newest first — across every file this session has worked through.")
+            hist_df = pd.DataFrame(st.session_state.processed_log)
+            st.dataframe(hist_df, width="stretch", hide_index=True)
+            st.download_button(
+                "Download history as CSV",
+                data=hist_df.to_csv(index=False).encode(),
+                file_name="processed_windows_history.csv",
+                mime="text/csv",
+                key="hist_dl_diag",
+            )
+            st.divider()
+
+        if st.session_state.last_export_results is not None:
+            n_ok = sum(1 for _, ok, _ in st.session_state.last_export_results if ok)
+            n_total = len(st.session_state.last_export_results)
+            label = f"Last auto-export — {st.session_state.last_export_time.strftime('%Y-%m-%d %H:%M:%S')} ({n_ok}/{n_total} succeeded)"
+            with st.expander(label, expanded=(n_ok < n_total)):
+                for name, ok, msg in st.session_state.last_export_results:
+                    st.caption(f"{'✅' if ok else '❌'} {name} → {msg}")
+
+        w = st.session_state.current_window
+        if w is not None and not w.empty:
+            c_head1, c_head2 = st.columns([3, 1])
+            with c_head1:
+                st.subheader(f"Window {w['Time'].min():.1f}s – {w['Time'].max():.1f}s ({len(w):,} rows)")
+            with c_head2:
+                compute_time = st.session_state.get("last_analysis_time_ms", 0.0)
+                st.metric("⚡ Compute Time", f"{compute_time:.1f} ms")
+
+            st.plotly_chart(plot_timeseries(w, channel), width="stretch")
+
+            raw_freqs, raw_mags = compute_fft_for_channel(w, channel, sampling_rate)
+            fft_freqs, fft_mags = mask_band(raw_freqs, raw_mags, fft_low, fft_high)
+            c1, c2 = st.columns(2)
+            with c1:
+                st.plotly_chart(plot_fft(fft_freqs, fft_mags, channel, fft_low, fft_high), width="stretch")
+            with c2:
+                try:
+                    st.plotly_chart(plot_distribution(w, channel), width="stretch")
+                except Exception as e:
+                    st.error(f"Distribution plot failed: {e}")
+
+            st.subheader("FFT Diagnostics")
+            try:
+                #fft_diag = compute_fft_diagnostics(fft_freqs, fft_mags, peak_prominence_pct / 100)
+                fft_diag = compute_fft_diagnostics(fft_freqs, fft_mags)
+                ###
+                #fcols = st.columns(4)
+                #for i, (k, v) in enumerate(fft_diag.items()):
+                #    display = "N/A" if (v is None or np.isnan(v)) else f"{v:,.4f}"
+                #    fcols[i % 4].metric(k, display)
+                ###
+                fcols = st.columns(2)  # Changed from 4 to 2
+                fcols[0].metric("Spectral Entropy", f"{fft_diag['Spectral Entropy']:,.4f}" if not np.isnan(fft_diag['Spectral Entropy']) else "N/A")
+                fcols[1].metric("Peak-to-Noise Ratio (dB)", f"{fft_diag['Peak-to-Noise Ratio (dB)']:,.4f}" if not np.isnan(fft_diag['Peak-to-Noise Ratio (dB)']) else "N/A")
+    
+            except Exception as e:
+                st.error(f"FFT diagnostics failed: {e}")
+
+            p_series = w["POWER"].dropna() if "POWER" in w.columns else pd.Series(dtype=float)
+            p_ratio = float((p_series < 10).mean()) if not p_series.empty else 0.0
+            render_shape_panel(
+                raw_freqs, raw_mags,
+                power_idle_ratio=p_ratio,
+            )
+
+            st.subheader("Time-Series Metrics")
+            try:
+                metrics = compute_metrics(w[channel])
+                cols = st.columns(4)
+                for i, (k, v) in enumerate(metrics.items()):
+                    display = f"{v:,.4f}" if isinstance(v, (float, np.floating)) else f"{v}"
+                    cols[i % 4].metric(k, display)
+            except Exception as e:
+                st.error(f"Metrics failed: {e}")
+
+            st.download_button(
+                "Download this window as CSV",
+                data=w.to_csv(index=False).encode(),
+                file_name=f"window_{w['Time'].min():.0f}_{w['Time'].max():.0f}s.csv",
+                mime="text/csv",
+                key="win_dl_diag",
+            )
+        elif live_source_mode == "Folder (watch for newest .txt)":
+            if not live_fetch_error and not live_status:
+                st.info("Watching the folder — the newest .txt will be analysed as soon as it has stopped changing.")
         else:
-            parsed = parse_tabular_text(text, link_has_header)
-            if parsed.empty:
-                st.warning("Fetched the link, but got 0 parseable rows — check the response format "
-                            "matches tab-separated Time/SPEED/POWER/... and the header-rows checkbox above.")
-            else:
-                st.session_state.manual_df = _coerce_numeric(pd.concat(
-                    [st.session_state.manual_df, parsed], ignore_index=True
-                ))
-                st.success(f"Added {len(parsed):,} rows fetched from the link.")
-    st.caption("Plain GET, no authentication. If your link needs an API key or token, tell me and I'll add a field for it.")
+            buffered = len(st.session_state.buffer)
+            latest_t = st.session_state.buffer["Time"].max() if buffered else 0.0
+            st.info(
+                f"Waiting for the first complete {window_seconds}s window — "
+                f"{buffered:,} rows buffered so far, latest Time = {latest_t:.1f}s "
+                f"({window_end - latest_t:.1f}s of data still needed)."
+            )
 
-if st.button("Clear all manual data"):
-    st.session_state.manual_df = pd.DataFrame(columns=COLUMNS)
-    st.session_state.last_upload_sig = None
+        if live_status:
+            st.info(live_status)
+        if live_fetch_error:
+            st.error(f"{live_fetch_error} (will check again in {poll_seconds}s)")
 
-manual_df = st.session_state.manual_df
-if not manual_df.empty:
-    manual_windows = segment_into_windows(manual_df, window_seconds)
-    st.caption(f"{len(manual_df):,} manual rows loaded, spanning {manual_df['Time'].max():.1f}s "
-               f"→ segmented into {len(manual_windows)} window(s) of {window_seconds}s.")
-
-    labels = [f"Window {i+1}: {s:.1f}s – {e:.1f}s ({len(d):,} rows)" for i, (s, e, d) in enumerate(manual_windows)]
-    choice = st.selectbox("Select a window to analyze", options=range(len(labels)), format_func=lambda i: labels[i])
-    _, _, mw = manual_windows[choice]
-
-    st.plotly_chart(plot_timeseries(mw, channel), width="stretch")
-
-    manual_raw_freqs, manual_raw_mags = compute_fft_for_channel(mw, channel, sampling_rate)
-    manual_fft_freqs, manual_fft_mags = mask_band(manual_raw_freqs, manual_raw_mags, fft_low, fft_high)
-    mcol1, mcol2 = st.columns(2)
-    with mcol1:
-        st.plotly_chart(plot_fft(manual_fft_freqs, manual_fft_mags, channel, fft_low, fft_high),
-                         width="stretch")
-    with mcol2:
-        try:
-            st.plotly_chart(plot_distribution(mw, channel), width="stretch")
-        except Exception as e:
-            st.error(f"Distribution plot failed: {e}")
-
-    st.subheader("FFT Diagnostics (manual window)")
-    try:
-        manual_fft_diag = compute_fft_diagnostics(manual_fft_freqs, manual_fft_mags, peak_prominence_pct / 100)
-        mfcols = st.columns(4)
-        for i, (k, v) in enumerate(manual_fft_diag.items()):
-            display = "N/A" if (v is None or np.isnan(v)) else f"{v:,.4f}"
-            mfcols[i % 4].metric(k, display)
-    except Exception as e:
-        st.error(f"FFT diagnostics failed: {e}")
-
-    m_p_data = mw["POWER"].dropna() if "POWER" in mw.columns else pd.Series(dtype=float)
-    render_shape_panel(
-        manual_raw_freqs, manual_raw_mags,
-        power_mean=float(m_p_data.mean()) if not m_p_data.empty else np.nan,
-        power_median=float(m_p_data.median()) if not m_p_data.empty else np.nan,
-        title_suffix=" (manual window)",
-    )
+        if live_source_mode == "Single file":
+            st.caption(f"File offset read so far: {st.session_state.byte_offset:,} bytes · polling every {poll_seconds}s")
+        else:
+            tracked = st.session_state.tracked_file
+            tracked_display = os.path.basename(tracked) if tracked else "none yet"
+            target_label = "latest file" if nth_newest == 1 else "2nd latest file"
+            st.caption(f"Watching: **{folder_path or '(no folder set)'}** · {target_label}: "
+                    f"**{tracked_display}** · checking every {poll_seconds}s")
 
 
-    st.subheader("Time-Series Metrics (manual window)")
-    try:
-        manual_metrics = compute_metrics(mw[channel])
-        mcols = st.columns(4)
-        for i, (k, v) in enumerate(manual_metrics.items()):
-            display = f"{v:,.4f}" if isinstance(v, (float, np.floating)) else f"{v}"
-            mcols[i % 4].metric(k, display)
-    except Exception as e:
-        st.error(f"Metrics failed: {e}")
+# ===========================================================================
+# 3. CONFIGURATION & MANUAL DATA ENTRY
+# ===========================================================================
+elif view_mode == "Configuration & Manual Entry":
+    operator_slot.empty()
+    diagnostic_slot.empty()
+    with manual_slot.container():
+        st.subheader("Manual Data Entry")
+        st.caption(
+            "Upload, paste, or fetch-from-link data outside the live stream — same columns, "
+            "tab-separated. It's processed through the identical pipeline (windowing, FFT, "
+            "distribution, metrics, peak-envelope shape classification), but browsed by window "
+            "instead of advancing automatically, since the whole batch is available at once. "
+            "If you're actively typing in a text box below, turn off 'Auto-poll for new data' "
+            "in the sidebar first — a background refresh mid-edit will reset the box."
+        )
 
-    st.download_button(
-        "Download this manual window as CSV",
-        data=mw.to_csv(index=False).encode(),
-        file_name=f"manual_window_{choice+1}.csv",
-        mime="text/csv",
-    )
-else:
-    st.caption("No manual data loaded yet.")
+        mc1, mc2, mc3 = st.columns(3)
 
+        with mc1:
+            uploaded = st.file_uploader("Upload a file (.txt/.csv, same format as the log file)", type=["txt", "csv"])
+            has_header = st.checkbox("File starts with the 2 header rows (same as the log format)", value=True)
+            if uploaded is not None:
+                sig = (uploaded.name, uploaded.size)
+                if sig != st.session_state.last_upload_sig:
+                    text = uploaded.getvalue().decode(errors="replace")
+                    parsed = parse_tabular_text(text, has_header)
+                    if not parsed.empty:
+                        st.session_state.manual_df = _coerce_numeric(pd.concat(
+                            [st.session_state.manual_df, parsed], ignore_index=True
+                        ))
+                        st.session_state.last_upload_sig = sig
+                        st.success(f"Added {len(parsed):,} rows from {uploaded.name}.")
+
+        with mc2:
+            pasted = st.text_area(
+                "...or paste rows directly (tab-separated, no header — just data rows)",
+                height=120,
+                placeholder="0.000\t1500.2\t60.1\t50.0\t230.5\t10.1\t10.0\t0\t0",
+            )
+            if st.button("Add pasted rows"):
+                if pasted.strip():
+                    parsed = parse_tabular_text(pasted, has_header_rows=False)
+                    if not parsed.empty:
+                        st.session_state.manual_df = _coerce_numeric(pd.concat(
+                            [st.session_state.manual_df, parsed], ignore_index=True
+                        ))
+                        st.success(f"Added {len(parsed):,} rows from pasted text.")
+                else:
+                    st.warning("Nothing to add — the box is empty.")
+
+        with mc3:
+            link_url = st.text_input(
+                "...or fetch from a link (HTTP/HTTPS, returns the same tab-separated data)",
+                placeholder="https://example.com/latest-data",
+            )
+            link_has_header = st.checkbox("Link response starts with the 2 header rows", value=False)
+            if st.button("Fetch from link"):
+                text, err = fetch_url_text(link_url)
+                if err:
+                    st.error(f"Fetch failed: {err}")
+                else:
+                    parsed = parse_tabular_text(text, link_has_header)
+                    if parsed.empty:
+                        st.warning("Fetched the link, but got 0 parseable rows — check the response format "
+                                    "matches tab-separated Time/SPEED/POWER/... and the header-rows checkbox above.")
+                    else:
+                        st.session_state.manual_df = _coerce_numeric(pd.concat(
+                            [st.session_state.manual_df, parsed], ignore_index=True
+                        ))
+                        st.success(f"Added {len(parsed):,} rows fetched from the link.")
+            st.caption("Plain GET, no authentication. If your link needs an API key or token, tell me and I'll add a field for it.")
+
+        if st.button("Clear all manual data"):
+            st.session_state.manual_df = pd.DataFrame(columns=COLUMNS)
+            st.session_state.last_upload_sig = None
+
+        manual_df = st.session_state.manual_df
+        if not manual_df.empty:
+            manual_windows = segment_into_windows(manual_df, window_seconds)
+            st.caption(f"{len(manual_df):,} manual rows loaded, spanning {manual_df['Time'].max():.1f}s "
+                    f"→ segmented into {len(manual_windows)} window(s) of {window_seconds}s.")
+
+            labels = [f"Window {i+1}: {s:.1f}s – {e:.1f}s ({len(d):,} rows)" for i, (s, e, d) in enumerate(manual_windows)]
+            choice = st.selectbox("Select a window to analyze", options=range(len(labels)), format_func=lambda i: labels[i])
+            _, _, mw = manual_windows[choice]
+
+            st.plotly_chart(plot_timeseries(mw, channel), width="stretch")
+
+            # Benchmark manual computation
+            t_manual_start = time.perf_counter()
+
+            manual_raw_freqs, manual_raw_mags = compute_fft_for_channel(mw, channel, sampling_rate)
+            manual_fft_freqs, manual_fft_mags = mask_band(manual_raw_freqs, manual_raw_mags, fft_low, fft_high)
+            mcol1, mcol2 = st.columns(2)
+            with mcol1:
+                st.plotly_chart(plot_fft(manual_fft_freqs, manual_fft_mags, channel, fft_low, fft_high),
+                                width="stretch")
+            with mcol2:
+                try:
+                    st.plotly_chart(plot_distribution(mw, channel), width="stretch")
+                except Exception as e:
+                    st.error(f"Distribution plot failed: {e}")
+
+            st.subheader("FFT Diagnostics (manual window)")
+            try:
+                #manual_fft_diag = compute_fft_diagnostics(manual_fft_freqs, manual_fft_mags, peak_prominence_pct / 100)
+                manual_fft_diag = compute_fft_diagnostics(manual_fft_freqs, manual_fft_mags)
+                ###
+                # mfcols = st.columns(4)
+                #for i, (k, v) in enumerate(manual_fft_diag.items()):
+                #    display = "N/A" if (v is None or np.isnan(v)) else f"{v:,.4f}"
+                #    mfcols[i % 4].metric(k, display)
+                ###
+                mfcols = st.columns(2)  # Changed from 4 to 2
+                mfcols[0].metric("Spectral Entropy", f"{manual_fft_diag['Spectral Entropy']:,.4f}" if not np.isnan(manual_fft_diag['Spectral Entropy']) else "N/A")
+                mfcols[1].metric("Peak-to-Noise Ratio (dB)", f"{manual_fft_diag['Peak-to-Noise Ratio (dB)']:,.4f}" if not np.isnan(manual_fft_diag['Peak-to-Noise Ratio (dB)']) else "N/A")
+            
+            except Exception as e:
+                st.error(f"FFT diagnostics failed: {e}")
+
+            m_p_series = mw["POWER"].dropna() if "POWER" in mw.columns else pd.Series(dtype=float)
+            m_p_ratio = float((m_p_series < 10).mean()) if not m_p_series.empty else 0.0
+            render_shape_panel(
+                manual_raw_freqs, manual_raw_mags,
+                power_idle_ratio=m_p_ratio,
+                title_suffix=" (manual window)",
+            )
+
+            st.subheader("Time-Series Metrics (manual window)")
+            try:
+                manual_metrics = compute_metrics(mw[channel])
+                mcols = st.columns(4)
+                for i, (k, v) in enumerate(manual_metrics.items()):
+                    display = f"{v:,.4f}" if isinstance(v, (float, np.floating)) else f"{v}"
+                    mcols[i % 4].metric(k, display)
+            except Exception as e:
+                st.error(f"Metrics failed: {e}")
+
+            manual_duration_ms = (time.perf_counter() - t_manual_start) * 1000
+
+            # Render compute time badge
+            st.caption(f"⚡ **Analysis computed in:** `{manual_duration_ms:.1f} ms`")
+
+            st.download_button(
+                "Download this manual window as CSV",
+                data=mw.to_csv(index=False).encode(),
+                file_name=f"manual_window_{choice+1}.csv",
+                mime="text/csv",
+                key="win_dl_manual",
+            )
+        else:
+            st.caption("No manual data loaded yet.")
+
+# ===========================================================================
+# 4. AUTO-POLL REFRESH (Runs at the very bottom outside all conditionals)
+# ===========================================================================
 if auto_refresh:
     time.sleep(poll_seconds)
     st.rerun()
