@@ -53,7 +53,7 @@ jobs:
           --copy-metadata choreographer
           --copy-metadata logistro
           --add-data "app.py;."
-          --add-data "natural-capital-img8.png"
+          --add-data "natural-capital-img8.png;."
           --noconfirm
           launcher.py
 
