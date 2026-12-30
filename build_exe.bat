@@ -1,6 +1,6 @@
 @echo off
 REM ============================================================================
-REM Builds SensorStreamMonitor.exe from app.py + launcher.py.
+REM Builds TubeWeldQualityMonitor.exe from app.py + launcher.py.
 REM MUST be run on a real Windows machine — PyInstaller cannot cross-compile,
 REM so running this on Mac/Linux produces a Mac/Linux binary, not a .exe.
 REM
@@ -13,9 +13,10 @@ REM   2. Open Command Prompt in this folder and run:
 REM        pip install -r requirements-build.txt
 REM ============================================================================
 
-pyinstaller --onedir --name SensorStreamMonitor ^
+pyinstaller --onedir --name TubeWeldQualityMonitor ^
   --collect-all streamlit ^
   --collect-all plotly ^
+  --collect-all scipy ^
   --collect-data kaleido ^
   --collect-data choreographer ^
   --hidden-import kaleido ^
@@ -31,14 +32,15 @@ pyinstaller --onedir --name SensorStreamMonitor ^
   --copy-metadata choreographer ^
   --copy-metadata logistro ^
   --add-data "app.py;." ^
+  --add-data "natural-capital-img8.png;." ^
   --noconfirm ^
   launcher.py
 
 echo.
 echo ============================================================================
-echo Build finished. The app is in: dist\SensorStreamMonitor\
-echo Run it by double-clicking: dist\SensorStreamMonitor\SensorStreamMonitor.exe
-echo To share with colleagues, zip the WHOLE "SensorStreamMonitor" folder —
+echo Build finished. The app is in: dist\TubeWeldQualityMonitor\
+echo Run it by double-clicking: dist\TubeWeldQualityMonitor\TubeWeldQualityMonitor.exe
+echo To share with colleagues, zip the WHOLE "TubeWeldQualityMonitor" folder -
 echo the .exe alone will not run without the other files next to it.
 echo ============================================================================
 pause
